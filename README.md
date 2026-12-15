@@ -38,7 +38,7 @@ A Windows SmartScreen warning will likely show up as the installer is not code-s
 
 - The programs (`nts-tray.exe` and `nts-client.exe`) are installed to `C:\Program Files\nts-client` by default. Do avoid placing it in your Windows user folder as the service may not have enough permissions to run.
 - Adds the **NTS Client** service which starts with Windows and runs as `LOCAL SERVICE`.
-- Disables the default **Windows Time Service** (w32time) to prevent the service from clashing with the clock time. Uninstalling the application sets the service back.
+- Disables the default **Windows Time Service** (w32time) to prevent the service from clashing with the clock time. Before the first takeover it records Windows Time's actual start type and running state (including an already-disabled or missing service) in an administrator-protected `HKLM` registry value. Uninstalling restores that state, unless Windows Time was changed externally in the meantime: then it is left untouched and the conflict is reported. If starting the NTS service fails, the takeover is rolled back. Stopping the service for an update keeps Windows Time and its saved state as they are. Installs upgraded from a version without this record use a legacy fallback (set Windows Time to manual only if it is still disabled) without claiming that was its original state.
 - Opens the tray app when you sign in (can be disabled in-app)
 - Keeps its settings and program log in `C:\ProgramData\nts-client` (see `sync.log`)
 

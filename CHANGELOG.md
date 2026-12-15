@@ -3,6 +3,17 @@
 Each version's section here is also its GitHub release notes, and what the
 tray's "What's new" link opens.
 
+## Unreleased
+
+- Safely preserve the Windows Time service state across install, start, stop,
+  update and uninstall. The actual start type and running state are recorded
+  in `HKLM` before the first takeover and restored on uninstall unless Windows
+  Time was changed externally; in that case the conflict is reported and
+  nothing is overwritten. A failed service start rolls Windows Time back
+  only after confirming NTS Client has stopped. Older installs without a
+  saved state keep a legacy fallback; repeating an uninstall does not
+  re-enable an originally disabled Windows Time service.
+
 ## 1.0.3
 
 - Starting with Windows now opens NTS Client quietly in the tray, as intended,
