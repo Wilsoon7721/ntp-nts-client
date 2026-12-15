@@ -1,13 +1,13 @@
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_platform_verifier::BuilderVerifierExt;
 
 pub const DEFAULT_KE_PORT: u16 = 4460;
@@ -20,6 +20,87 @@ pub const PROTOCOL_NTPV4: u16 = 0;
 pub const AEAD_AES_SIV_CMAC_256: u16 = 15;
 const AES_SIV_CMAC_256_KEY_LEN: usize = 32;
 const MAX_RESPONSE_LEN: usize = 64 * 1024;
+/// A small administrator-managed CA bundle; larger inputs are a configuration error.
+const MAX_CA_CERTIFICATES: usize = 64;
+
+/// Which trust anchors are used to authenticate the NTS-KE TLS server.
+///
+/// This is deliberately an explicit value, never a global switch: one source
+/// can trust a private CA without changing the Windows certificate store or
+/// the trust used by any other source.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum TrustContext {
+    /// Windows' own certificate store, kept current by Windows Update.
+    System,
+    /// Only the validated certificate authorities in this bundle.
+    PrivateCa(PrivateCaTrust),
+}
+
+/// Validated public CA certificates (DER). Private keys are never part of a
+/// trust context and cannot be supplied through a policy file.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PrivateCaTrust {
+    certs: Vec<Vec<u8>>,
+}
+
+impl PrivateCaTrust {
+    pub fn certs(&self) -> &[Vec<u8>] {
+        &self.certs
+    }
+}
+
+impl fmt::Debug for PrivateCaTrust {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateCaTrust")
+            .field("certificates", &self.certs.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for TrustContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => f.write_str("System"),
+            Self::PrivateCa(ca) => f.debug_tuple("PrivateCa").field(ca).finish(),
+        }
+    }
+}
+
+impl TrustContext {
+    /// Builds a private trust context from DER-encoded certificates.
+    ///
+    /// Every certificate must parse as an X.509 trust anchor. Empty input,
+    /// truncated DER or non-certificate data is rejected; callers must report
+    /// that as a configuration error rather than falling back to system trust.
+    pub fn private_ca(certs: Vec<Vec<u8>>) -> Result<Self, String> {
+        if certs.is_empty() {
+            return Err("the CA bundle contains no certificates".into());
+        }
+        if certs.len() > MAX_CA_CERTIFICATES {
+            return Err(format!(
+                "the CA bundle contains {} certificates (limit {MAX_CA_CERTIFICATES})",
+                certs.len()
+            ));
+        }
+        let mut roots = RootCertStore::empty();
+        for (index, der) in certs.iter().enumerate() {
+            if der.is_empty() {
+                return Err(format!("certificate {} is empty", index + 1));
+            }
+            roots
+                .add(CertificateDer::from(der.clone()))
+                .map_err(|e| format!("certificate {} is not valid X.509 DER: {e}", index + 1))?;
+        }
+        let mut certs = certs;
+        certs.sort();
+        certs.dedup();
+        Ok(Self::PrivateCa(PrivateCaTrust { certs }))
+    }
+
+    pub fn is_system(&self) -> bool {
+        matches!(self, Self::System)
+    }
+}
 
 pub mod record_type {
     pub const END_OF_MESSAGE: u16 = 0;
@@ -130,9 +211,13 @@ pub fn parse_response(records: &[Record]) -> Result<KeResponse, KeError> {
     let mut ntp_server = None;
     let mut ntp_port = None;
 
-    for rec in records {
+    for (index, rec) in records.iter().enumerate() {
         match rec.kind {
-            END_OF_MESSAGE => break,
+            END_OF_MESSAGE => {
+                if !rec.critical || !rec.body.is_empty() || index + 1 != records.len() {
+                    return Err(KeError::BadResponse("invalid End of Message record"));
+                }
+            }
             ERROR => {
                 let code = rec.body_u16s()?.first().copied().unwrap_or(u16::MAX);
                 return Err(KeError::ServerError(code));
@@ -144,6 +229,9 @@ pub fn parse_response(records: &[Record]) -> Result<KeResponse, KeError> {
             }
 
             NEXT_PROTOCOL => {
+                if !rec.critical {
+                    return Err(KeError::BadResponse("non-critical Next Protocol record"));
+                }
                 if protocol.is_some() {
                     return Err(KeError::BadResponse("duplicate Next Protocol record"));
                 }
@@ -247,6 +335,7 @@ pub enum KeError {
     Tls(rustls::Error),
     Timeout(&'static str),
     AlpnMismatch,
+    InvalidTrust(String),
     ServerError(u16),
     ServerWarning(u16),
     UnrecognizedCritical(u16),
@@ -262,6 +351,7 @@ impl fmt::Display for KeError {
             Self::Tls(e) => write!(f, "TLS error: {e}"),
             Self::Timeout(phase) => write!(f, "timed out during {phase}"),
             Self::AlpnMismatch => write!(f, "server did not agree to ALPN \"ntske/1\""),
+            Self::InvalidTrust(why) => write!(f, "invalid private trust anchor: {why}"),
             Self::ServerError(c) => {
                 let what = match c {
                     0 => "unrecognized critical record",
@@ -303,14 +393,31 @@ impl From<rustls::Error> for KeError {
     }
 }
 
-/// Certificates are checked against Windows' certificate store, which Windows
-/// Update keeps current, so new or retired root CAs don't need a new build
-fn tls_config() -> Result<Arc<ClientConfig>, KeError> {
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_platform_verifier()?
-            .with_no_client_auth();
+/// Builds the NTS-KE TLS client configuration for an explicit trust context.
+///
+/// System trust uses Windows' certificate store, which Windows Update keeps
+/// current, so new or retired root CAs don't need a new build. A private CA
+/// gets an empty root store containing only its validated certificates and
+/// rustls' normal WebPKI name/IP-SAN verifier; the Windows store is never
+/// modified or consulted for such a source.
+pub fn tls_config(trust: &TrustContext) -> Result<Arc<ClientConfig>, KeError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let mut config = match trust {
+        TrustContext::System => builder.with_platform_verifier()?.with_no_client_auth(),
+        TrustContext::PrivateCa(ca) => {
+            let mut roots = RootCertStore::empty();
+            for der in ca.certs() {
+                roots
+                    .add(CertificateDer::from(der.clone()))
+                    .map_err(|e| KeError::InvalidTrust(e.to_string()))?;
+            }
+            builder
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        }
+    };
     config.alpn_protocols = vec![ALPN.to_vec()];
     Ok(Arc::new(config))
 }
@@ -329,10 +436,22 @@ fn export_key(conn: &ClientConnection, aead: u16, direction: u8) -> Result<Vec<u
     Ok(key)
 }
 
-/// Runs NTS-KE against `host:port` and returns keys + cookies
-pub fn key_exchange(host: &str, port: u16, timeout: Duration) -> Result<NtsKeys, KeError> {
-    let server_name =
-        ServerName::try_from(host.to_owned()).map_err(|_| KeError::InvalidName(host.into()))?;
+/// Runs NTS-KE against `host:port` using `trust` and returns keys + cookies.
+///
+/// An IP literal is always checked as `ServerName::IpAddress`, so the server
+/// certificate must contain the matching IP SAN; it is never treated as a DNS
+/// name that a certificate for a different identity could satisfy.
+pub fn key_exchange(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    trust: &TrustContext,
+) -> Result<NtsKeys, KeError> {
+    let server_name = match host.parse::<IpAddr>() {
+        Ok(ip) => ServerName::IpAddress(ip.into()),
+        Err(_) => ServerName::try_from(host.to_owned())
+            .map_err(|_| KeError::InvalidName(host.into()))?,
+    };
 
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
@@ -345,7 +464,7 @@ pub fn key_exchange(host: &str, port: u16, timeout: Duration) -> Result<NtsKeys,
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
-    let conn = ClientConnection::new(tls_config()?, server_name)?;
+    let conn = ClientConnection::new(tls_config(trust)?, server_name)?;
     let mut tls = StreamOwned::new(conn, tcp);
 
     // Finish the handshake first so ALPN is checked
@@ -451,12 +570,13 @@ pub fn key_exchange_with_retries(
     host: &str,
     port: u16,
     timeout: Duration,
+    trust: &TrustContext,
     mut on_retry: impl FnMut(u32, &KeError),
 ) -> Result<NtsKeys, KeError> {
     const ATTEMPTS: u32 = 3;
     let mut attempt = 1;
     loop {
-        match key_exchange(host, port, timeout) {
+        match key_exchange(host, port, timeout, trust) {
             Ok(k) => return Ok(k),
             Err(e) if attempt < ATTEMPTS => {
                 on_retry(attempt, &e);
@@ -493,6 +613,7 @@ pub fn split_host_port(s: &str, default_port: u16) -> Result<(String, u16), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{TestCa, spawn_ke_server};
 
     fn encode_all(records: &[Record]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -567,6 +688,26 @@ mod tests {
     }
 
     #[test]
+    fn reject_invalid_negotiation_framing() {
+        let mut records = good_response();
+        records[0].critical = false;
+        assert!(parse_response(&records).is_err());
+
+        for invalid in [
+            Record::new(false, END_OF_MESSAGE, vec![]),
+            Record::new(true, END_OF_MESSAGE, vec![0]),
+        ] {
+            let mut records = good_response();
+            *records.last_mut().unwrap() = invalid;
+            assert!(parse_response(&records).is_err());
+        }
+
+        let mut records = good_response();
+        records.push(eom());
+        assert!(parse_response(&records).is_err());
+    }
+
+    #[test]
     fn parse_rejections() {
         let err = |recs: Vec<Record>| parse_response(&recs).unwrap_err().to_string();
 
@@ -615,6 +756,136 @@ mod tests {
             ["[::1]:1", "1.1.1.1:1", "[::2]:1", "2.2.2.2:1", "3.3.3.3:1"]
         );
         assert!(interleave_families(&[]).is_empty());
+    }
+
+    fn exchange(
+        host: &str,
+        port: u16,
+        ca: &TestCa,
+    ) -> Result<NtsKeys, KeError> {
+        key_exchange(host, port, Duration::from_secs(5), &ca.trust())
+    }
+
+    #[test]
+    fn private_ca_trust_context_rejects_empty_and_malformed_input() {
+        assert!(TrustContext::private_ca(Vec::new()).is_err());
+        assert!(TrustContext::private_ca(vec![Vec::new()]).is_err());
+        assert!(TrustContext::private_ca(vec![vec![0x30, 0x01, 0x00]]).is_err());
+    }
+
+    #[test]
+    fn private_ca_trust_context_is_equality_stable() {
+        let ca = TestCa::new();
+        let a = TrustContext::private_ca(vec![ca.cert_der.clone()]).unwrap();
+        let b = TrustContext::private_ca(vec![ca.cert_der.clone(), ca.cert_der.clone()]).unwrap();
+        assert_eq!(a, b, "duplicate certificates normalize");
+        assert_ne!(a, TrustContext::System);
+        assert!(matches!(a, TrustContext::PrivateCa(_)));
+    }
+
+    #[test]
+    fn matching_private_ca_and_dns_san_succeeds() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let keys = exchange("localhost", port, &ca).expect("trusted DNS certificate");
+        server.join().unwrap();
+        assert_eq!(keys.aead, AEAD_AES_SIV_CMAC_256);
+        assert_eq!(keys.cookies.len(), 1);
+        assert!(keys.tls_version.contains("TLSv1_3"), "{}", keys.tls_version);
+    }
+
+    #[test]
+    fn wrong_private_ca_is_rejected() {
+        let ca = TestCa::new();
+        let other = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = exchange("localhost", port, &other).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn foreign_root_certificate_is_rejected() {
+        let ca = TestCa::new();
+        let foreign = TestCa::new();
+        let leaf = foreign.issue_default(&["localhost"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = exchange("localhost", port, &ca).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn wrong_dns_san_is_rejected() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["other.example"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = exchange("localhost", port, &ca).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn expired_certificate_is_rejected() {
+        let ca = TestCa::new();
+        let leaf = ca.issue(&["localhost"], 2000, 2001);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = exchange("localhost", port, &ca).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn ip_target_requires_a_matching_ip_san() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = exchange("127.0.0.1", port, &ca).unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn ip_target_with_matching_ip_san_succeeds() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["127.0.0.1"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let keys = exchange("127.0.0.1", port, &ca).expect("IP SAN accepted");
+        server.join().unwrap();
+        assert_eq!(keys.cookies.len(), 1);
+    }
+
+    #[test]
+    fn system_trust_rejects_private_test_ca() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = key_exchange(
+            "localhost",
+            port,
+            Duration::from_secs(5),
+            &TrustContext::System,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(matches!(err, KeError::Io(_) | KeError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn certificate_failure_affects_only_the_failing_trust_context() {
+        let ca = TestCa::new();
+        let other = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+
+        let (port, server) = spawn_ke_server(&leaf);
+        assert!(exchange("localhost", port, &other).is_err());
+        server.join().unwrap();
+
+        let (port, server) = spawn_ke_server(&leaf);
+        assert!(exchange("localhost", port, &ca).is_ok());
+        server.join().unwrap();
     }
 
     #[test]
