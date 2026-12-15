@@ -47,6 +47,22 @@ impl Discipline {
         self.freq
     }
 
+    /// Keep oscillator calibration, but never infer drift from two different
+    /// servers' offsets. Stop correcting the old phase while reconnecting.
+    pub(crate) fn change_source(&mut self) -> f64 {
+        self.clear_history()
+    }
+
+    /// Drop path/phase history across a suspend/resume or network-change
+    /// interruption while keeping the calibrated oscillator frequency. A
+    /// measurement interval spanning the interruption must not be read as
+    /// drift, so the rate becomes frequency-only until new samples arrive.
+    pub(crate) fn clear_history(&mut self) -> f64 {
+        self.history.clear();
+        self.rate = self.freq.unwrap_or(0.0);
+        self.rate
+    }
+
     /// Rate correction to apply until the next update
     pub fn rate(&self) -> f64 {
         self.rate
@@ -150,6 +166,53 @@ mod tests {
         let mut d = Discipline::new(POLL);
         assert_eq!(d.update(0.0, 0.010), Action::Slew);
         assert_eq!(d.rate(), 0.010 / (4.0 * POLL));
+    }
+
+    #[test]
+    fn source_change_keeps_frequency_without_learning_path_bias() {
+        let mut d = Discipline::new(POLL);
+        d.update(0.0, 0.0);
+        d.update(POLL, -0.003);
+        let calibrated = d.freq().unwrap();
+        assert_eq!(d.change_source(), calibrated);
+
+        // The new path adds 20 ms, not a change in oscillator frequency.
+        let bias = 0.020;
+        assert_eq!(d.update(2.0 * POLL, bias), Action::Slew);
+        assert_eq!(d.freq(), Some(calibrated));
+        assert_eq!(d.rate(), calibrated + bias / (4.0 * POLL));
+
+        // Two samples from the new source can measure drift again.
+        let next = bias + (calibrated - d.rate() + 1e-6) * POLL;
+        d.update(3.0 * POLL, next);
+        assert!((d.freq().unwrap() - calibrated - 1e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn interruption_keeps_frequency_clears_history_and_relearns_only_after() {
+        let mut d = Discipline::new(POLL);
+        d.update(0.0, 0.0);
+        d.update(POLL, -0.003);
+        let calibrated = d.freq().unwrap();
+        assert_ne!(d.rate(), calibrated, "phase correction is active");
+
+        // Suspend/resume or path change: frequency kept, phase/history dropped.
+        assert_eq!(d.clear_history(), calibrated);
+        assert_eq!(d.freq(), Some(calibrated));
+        assert_eq!(d.rate(), calibrated);
+        assert!(d.history.is_empty());
+
+        // The first post-interruption sample (even after a long gap and with a
+        // new path bias) is slewed without treating the gap as drift.
+        let bias = 0.040;
+        assert_eq!(d.update(10_000.0, bias), Action::Slew);
+        assert_eq!(d.freq(), Some(calibrated));
+        assert_eq!(d.rate(), calibrated + bias / (4.0 * POLL));
+
+        // Only the interval between post-interruption samples measures drift.
+        let next = bias + (calibrated - d.rate() + 2e-6) * POLL;
+        d.update(10_000.0 + POLL, next);
+        assert!((d.freq().unwrap() - calibrated - 2e-6).abs() < 1e-12);
     }
 
     #[test]

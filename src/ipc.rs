@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::config::CustomServer;
 use crate::servers::Protocol;
-use crate::sync::Status;
+use crate::sync::{sanitize_reason, Status};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\nts-client";
 
@@ -77,6 +77,9 @@ pub struct Reply {
     #[serde(default)]
     pub custom: Option<CustomServer>,
     pub status: Status,
+    /// True when an administrator-managed NTS policy controls the source
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// Serves requests until creating a pipe instance fails
@@ -154,7 +157,7 @@ fn handle_client(pipe: &File, handler: &dyn Fn(Request, Client) -> Reply) -> io:
         Ok(request) => handler(request, client),
         Err(e) => {
             let mut r = handler(Request::Status, client);
-            r.error = Some(format!("bad request: {e}"));
+            r.error = Some(sanitize_reason(&format!("bad request: {e}")));
             r
         }
     };
@@ -244,6 +247,7 @@ fn open(name: &str) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
 
     #[test]
     fn request_json_shape() {
@@ -264,6 +268,208 @@ mod tests {
     }
 
     #[test]
+    fn reply_managed_field_is_backward_compatible() {
+        let old_json = r#"{"error":null,"server_id":"cloudflare","custom":null,"status":{"host":"time.cloudflare.com","protocol":"nts","state":"Synced","last_sync":null,"offset_ms":null,"delay_ms":null,"freq_ppm":null,"rate_ppm":null}}"#;
+        let old: Reply = serde_json::from_str(old_json).unwrap();
+        assert!(!old.managed);
+
+        let new = Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status: Status::default(),
+            managed: true,
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""managed":true"#));
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        assert!(back.managed);
+        assert_eq!(back.server_id, "home");
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct OldStatus {
+        host: String,
+        protocol: Option<Protocol>,
+        state: String,
+        last_sync: Option<f64>,
+        offset_ms: Option<f64>,
+        delay_ms: Option<f64>,
+        freq_ppm: Option<f64>,
+        rate_ppm: Option<f64>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct OldReply {
+        error: Option<String>,
+        server_id: String,
+        custom: Option<CustomServer>,
+        status: OldStatus,
+        #[serde(default)]
+        managed: bool,
+    }
+
+    fn full_status() -> Status {
+        Status {
+            host: "nts-a.example.org".into(),
+            protocol: Some(Protocol::Nts),
+            state: "Synced".into(),
+            last_sync: Some(1_700_000_000.0),
+            offset_ms: Some(12.5),
+            delay_ms: Some(8.25),
+            freq_ppm: Some(-3.5),
+            rate_ppm: Some(-3.0),
+            mode: Some("managed".into()),
+            favorite_id: Some("home".into()),
+            active_id: Some("travel-a".into()),
+            last_success_id: Some("travel-a".into()),
+            selection_state: Some("fallback".into()),
+            switch_reason: Some("authentication-failover".into()),
+            stratum: Some(2),
+            last_valid_age_s: Some(5.5),
+            next_check_in_s: Some(58.5),
+            last_valid_at: None,
+            next_check_at: None,
+        }
+    }
+
+    #[test]
+    fn old_reply_without_new_fields_loads_with_unknown_values() {
+        let old_json = r#"{"error":null,"server_id":"cloudflare","custom":null,"managed":false,
+            "status":{"host":"time.cloudflare.com","protocol":"nts","state":"Synced",
+            "last_sync":1700000000.0,"offset_ms":4.0,"delay_ms":9.0,"freq_ppm":1.0,"rate_ppm":0.5}}"#;
+        let reply: Reply = serde_json::from_str(old_json).unwrap();
+        assert!(!reply.managed);
+        assert_eq!(reply.status.state, "Synced");
+        assert_eq!(reply.status.offset_ms, Some(4.0));
+        assert_eq!(reply.status.mode, None);
+        assert_eq!(reply.status.favorite_id, None);
+        assert_eq!(reply.status.active_id, None);
+        assert_eq!(reply.status.last_success_id, None);
+        assert_eq!(reply.status.selection_state, None);
+        assert_eq!(reply.status.switch_reason, None);
+        assert_eq!(reply.status.stratum, None);
+        assert_eq!(reply.status.last_valid_age_s, None);
+        assert_eq!(reply.status.next_check_in_s, None);
+        assert!(reply.status.last_valid_at.is_none());
+        assert!(reply.status.next_check_at.is_none());
+    }
+
+    #[test]
+    fn new_reply_is_readable_by_an_old_tray_and_skips_unknown_fields() {
+        let mut status = full_status();
+        status.last_valid_at = Some(std::time::Instant::now());
+        status.next_check_at = Some(std::time::Instant::now());
+        let new = Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status,
+            managed: true,
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""mode":"managed""#));
+        assert!(json.contains(r#""selection_state":"fallback""#));
+        assert!(json.contains(r#""stratum":2"#));
+        assert!(json.contains(r#""last_valid_age_s":5.5"#));
+        assert!(json.contains(r#""next_check_in_s":58.5"#));
+        // Non-serialized monotonic timestamps never leak into the wire format.
+        assert!(!json.contains("last_valid_at"));
+        assert!(!json.contains("next_check_at"));
+
+        // An old tray's struct has no knowledge of the new fields and ignores them.
+        let old: OldReply = serde_json::from_str(&json).unwrap();
+        assert!(old.managed);
+        assert_eq!(old.server_id, "home");
+        assert_eq!(old.status.host, "nts-a.example.org");
+        assert_eq!(old.status.state, "Synced");
+        assert_eq!(old.status.offset_ms, Some(12.5));
+        assert_eq!(old.status.last_sync, Some(1_700_000_000.0));
+
+        // And the new code round-trips its own JSON.
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.status.mode.as_deref(), Some("managed"));
+        assert_eq!(back.status.favorite_id.as_deref(), Some("home"));
+        assert_eq!(back.status.active_id.as_deref(), Some("travel-a"));
+        assert_eq!(back.status.selection_state.as_deref(), Some("fallback"));
+        assert_eq!(back.status.stratum, Some(2));
+        assert_eq!(back.status.last_valid_age_s, Some(5.5));
+        assert_eq!(back.status.next_check_in_s, Some(58.5));
+    }
+
+    #[test]
+    fn absent_optional_fields_are_omitted_from_new_reply_json() {
+        let reply = Reply {
+            error: None,
+            server_id: "cloudflare".into(),
+            custom: None,
+            status: Status::default(),
+            managed: false,
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        for field in [
+            "mode",
+            "favorite_id",
+            "active_id",
+            "last_success_id",
+            "selection_state",
+            "switch_reason",
+            "stratum",
+            "last_valid_age_s",
+            "next_check_in_s",
+        ] {
+            assert!(!json.contains(&format!(r#""{field}""#)), "{field} in {json}");
+        }
+    }
+
+    #[test]
+    fn worst_case_reply_serialization_stays_under_max_line() {
+        // Every string is at the longest length any producer allows:
+        // sanitized error/reason 200 chars, host/id 260 chars.
+        let long_id = "a".repeat(260);
+        let long_host = "h".repeat(260);
+        let status = Status {
+            host: long_host,
+            protocol: Some(Protocol::Nts),
+            state: "No replies, holding frequency".into(),
+            last_sync: Some(1_700_000_000.123456),
+            offset_ms: Some(-999_999.999),
+            delay_ms: Some(999_999.999),
+            freq_ppm: Some(-500.0),
+            rate_ppm: Some(500.0),
+            mode: Some("managed".into()),
+            favorite_id: Some(long_id.clone()),
+            active_id: Some(long_id.clone()),
+            last_success_id: Some(long_id.clone()),
+            selection_state: Some("holdover".into()),
+            switch_reason: Some("x".repeat(200)),
+            stratum: Some(255),
+            last_valid_age_s: Some(1_000_000.0),
+            next_check_in_s: Some(1024.0),
+            last_valid_at: None,
+            next_check_at: None,
+        };
+        let reply = Reply {
+            error: Some("e".repeat(200)),
+            server_id: long_id,
+            custom: Some(CustomServer {
+                host: "c".repeat(260),
+                protocol: Protocol::Ntp,
+            }),
+            status,
+            managed: true,
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        let line_len = json.len() as u64 + 1; // newline written by handle_client
+        assert!(
+            line_len <= MAX_LINE,
+            "reply line {line_len} bytes exceeds MAX_LINE {MAX_LINE}"
+        );
+    }
+
+    #[test]
     fn round_trip_over_a_real_pipe() {
         let name = format!(r"\\.\pipe\nts-client-test-{}", std::process::id());
         let server_name = name.clone();
@@ -280,6 +486,7 @@ mod tests {
                     state: "Synced".into(),
                     ..Status::default()
                 },
+                managed: false,
             })
         });
 
