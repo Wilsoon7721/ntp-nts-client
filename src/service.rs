@@ -22,8 +22,10 @@ use windows_sys::Win32::System::Services::{
     SERVICE_START_TYPE,
 };
 
+use crate::acl;
 use crate::config::{self, Config, CustomServer};
 use crate::ipc::{self, Client, Reply, Request};
+use crate::policy::{PolicySource, PolicyState};
 use crate::servers::{self, Protocol};
 use crate::sync::{self, Command, Control, Status, SyncConfig};
 
@@ -54,6 +56,10 @@ pub fn install() -> Result<(), String> {
             ));
         }
     }
+    // Protect policy/CA files and the directory holding them on new installs
+    // and upgrades, including pre-created directories/files.
+    acl::harden_data_dir(&config::data_dir())?;
+
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -141,6 +147,14 @@ pub fn uninstall() -> Result<(), String> {
 
 /// Stops and disables Windows Time, then starts the service
 pub fn start() -> Result<(), String> {
+    // Refuse before touching Windows Time or the service if the administrator
+    // policy is malformed/unreadable. The service checks again on startup.
+    if let PolicyState::Invalid(reason) = PolicyState::load(&config::data_dir()) {
+        return Err(format!(
+            "{} is invalid: {reason}; refusing to start the service",
+            crate::policy::policy_path().display()
+        ));
+    }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| format!("could not open the service manager: {}", describe(e)))?;
 
@@ -369,19 +383,42 @@ fn service_main(_start_arguments: Vec<OsString>) {
         });
     };
 
-    let config = Arc::new(Mutex::new(Config::load()));
+    let managed = match policy_mode(PolicyState::load(&config::data_dir())) {
+        Ok(m) => m.map(Arc::new),
+        Err(e) => {
+            write_log(&format!("error: {e}"));
+            report(
+                ServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(2),
+            );
+            return;
+        }
+    };
+    // In managed mode the legacy config is ignored for the active source; do
+    // not even load it. Invalid policies have already stopped startup above.
+    let config = Arc::new(Mutex::new(if managed.is_some() {
+        Config::default()
+    } else {
+        Config::load()
+    }));
     let status = Arc::new(Mutex::new(Status::default()));
-    let source = config
-        .lock()
-        .map(|c| c.source())
-        .unwrap_or_else(|_| Config::default().source());
+    let source = match &managed {
+        Some(m) => m.source(),
+        None => config
+            .lock()
+            .map(|c| c.source())
+            .unwrap_or_else(|_| Config::default().source()),
+    };
 
     {
-        let (config, status, log) = (config.clone(), status.clone(), log.clone());
+        let (config, status, log, managed) =
+            (config.clone(), status.clone(), log.clone(), managed.clone());
         let commands = Mutex::new(commands);
         thread::spawn(move || {
-            let handler =
-                move |req, client| handle_request(req, client, &config, &status, &commands);
+            let handler = move |req, client| {
+                handle_request(req, client, managed.as_deref(), &config, &status, &commands)
+            };
             if let Err(e) = ipc::serve(ipc::PIPE_NAME, handler)
                 && let Ok(mut l) = log.lock()
             {
@@ -421,43 +458,79 @@ fn service_main(_start_arguments: Vec<OsString>) {
     );
 }
 
+/// Turns a loaded policy into the effective service mode. Invalid policies
+/// stop the service; only true absence selects legacy configuration.
+fn policy_mode(state: PolicyState) -> Result<Option<PolicySource>, String> {
+    match state {
+        PolicyState::Absent => Ok(None),
+        PolicyState::Valid(policy) => policy
+            .sources
+            .into_iter()
+            .next()
+            .map(Some)
+            .ok_or_else(|| "policy.json has no sources".to_string()),
+        PolicyState::Invalid(reason) => Err(format!(
+            "{} is invalid: {reason}",
+            crate::policy::policy_path().display()
+        )),
+    }
+}
+
 /// Answers the tray app
 fn handle_request(
     request: Request,
     client: Client,
+    managed: Option<&PolicySource>,
     config: &Mutex<Config>,
     status: &Mutex<Status>,
     commands: &Mutex<mpsc::Sender<Command>>,
 ) -> Reply {
-    let error = match request {
-        Request::Status => None,
-        Request::SetServer {
-            id,
-            accept_unauthenticated,
-        } => set_server(&id, accept_unauthenticated, config, commands).err(),
-        Request::SetCustom {
-            host,
-            protocol,
-            accept_unauthenticated,
-        } => set_custom(
-            host,
-            protocol,
-            accept_unauthenticated,
-            client,
-            config,
-            commands,
-        )
-        .err(),
+    let error = if let Some(managed) = managed {
+        match request {
+            Request::Status => None,
+            Request::SetServer { .. } | Request::SetCustom { .. } => Some(format!(
+                "the server is managed by the administrator (source {:?} in policy.json); \
+                 selection changes are disabled",
+                managed.id
+            )),
+        }
+    } else {
+        match request {
+            Request::Status => None,
+            Request::SetServer {
+                id,
+                accept_unauthenticated,
+            } => set_server(&id, accept_unauthenticated, config, commands).err(),
+            Request::SetCustom {
+                host,
+                protocol,
+                accept_unauthenticated,
+            } => set_custom(
+                host,
+                protocol,
+                accept_unauthenticated,
+                client,
+                config,
+                commands,
+            )
+            .err(),
+        }
     };
-    let (server_id, custom) = config
-        .lock()
-        .map(|c| (c.server.clone(), c.custom.clone()))
-        .unwrap_or_default();
+    let (server_id, custom, managed_flag) = if let Some(managed) = managed {
+        (managed.id.clone(), None, true)
+    } else {
+        let (id, custom) = config
+            .lock()
+            .map(|c| (c.server.clone(), c.custom.clone()))
+            .unwrap_or_default();
+        (id, custom, false)
+    };
     Reply {
         error,
         server_id,
         custom,
         status: status.lock().map(|s| s.clone()).unwrap_or_default(),
+        managed: managed_flag,
     }
 }
 
@@ -557,11 +630,225 @@ impl FileLog {
         let too_big = fs::metadata(&self.path).is_ok_and(|m| m.len() > MAX_LOG_BYTES);
         if too_big {
             self.file = None;
-            let _ = fs::rename(&self.path, self.path.with_extension("log.old"));
+            let old = self.path.with_extension("log.old");
+            if fs::rename(&self.path, &old).is_err() {
+                // Hardened data directories deny LocalService DELETE, so a
+                // rename can fail. Preserve one old log by copying and
+                // truncating instead of deleting the protected file.
+                if fs::copy(&self.path, &old).is_ok() {
+                    let _ = OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&self.path);
+                }
+            }
             self.reopen();
         }
         if let Some(f) = &mut self.file {
             let _ = writeln!(f, "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    use crate::config::CUSTOM_ID;
+    use crate::policy::Policy;
+
+    fn managed_source(id: &str, host: &str) -> PolicySource {
+        PolicySource {
+            id: id.into(),
+            host: host.into(),
+            ca_file: None,
+        }
+    }
+
+    #[test]
+    fn policy_mode_separates_absent_valid_and_invalid() {
+        assert!(policy_mode(PolicyState::Absent).unwrap().is_none());
+
+        let valid = PolicyState::Valid(Policy {
+            version: 1,
+            sources: vec![managed_source("home", "192.0.2.10")],
+        });
+        let managed = policy_mode(valid).unwrap().unwrap();
+        assert_eq!(managed.id, "home");
+        assert_eq!(managed.source().host, "192.0.2.10");
+        assert_eq!(managed.source().protocol, Protocol::Nts);
+
+        let invalid = PolicyState::Invalid("malformed policy".into());
+        let err = policy_mode(invalid).unwrap_err();
+        assert!(err.contains("malformed policy"), "{err}");
+    }
+
+    #[test]
+    fn managed_mode_rejects_both_selection_requests_before_switch() {
+        let managed = managed_source("home", "192.0.2.10");
+        // Even if a legacy custom config were present in memory, managed mode
+        // must never report it or mutate it.
+        let legacy = Config {
+            server: CUSTOM_ID.into(),
+            custom: Some(CustomServer {
+                host: "legacy.example.org".into(),
+                protocol: Protocol::Ntp,
+            }),
+        };
+        let config = Mutex::new(legacy);
+        let status = Mutex::new(Status {
+            host: "192.0.2.10".into(),
+            protocol: Some(Protocol::Nts),
+            state: "Connected".into(),
+            ..Status::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        let commands = Mutex::new(tx);
+
+        // accept_unauthenticated=true is deliberately set to prove the policy
+        // rejection happens before any switch/consent handling.
+        let r1 = handle_request(
+            Request::SetServer {
+                id: "pool".into(),
+                accept_unauthenticated: true,
+            },
+            Client { is_admin: true },
+            Some(&managed),
+            &config,
+            &status,
+            &commands,
+        );
+        assert!(r1.error.as_deref().unwrap().contains("managed"), "{:?}", r1.error);
+        assert!(r1.managed);
+        assert_eq!(r1.server_id, "home");
+        assert_eq!(r1.custom, None);
+
+        let r2 = handle_request(
+            Request::SetCustom {
+                host: "evil.example.org".into(),
+                protocol: Protocol::Ntp,
+                accept_unauthenticated: true,
+            },
+            Client { is_admin: true },
+            Some(&managed),
+            &config,
+            &status,
+            &commands,
+        );
+        assert!(r2.error.as_deref().unwrap().contains("managed"), "{:?}", r2.error);
+        assert!(r2.managed);
+        assert_eq!(r2.server_id, "home");
+        assert_eq!(r2.custom, None);
+
+        // No Command::SetSource was queued and legacy config is untouched.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected)
+        ));
+        {
+            let c = config.lock().unwrap();
+            assert_eq!(c.server, CUSTOM_ID);
+            assert_eq!(c.custom.as_ref().unwrap().host, "legacy.example.org");
+        }
+
+        let status_reply = handle_request(
+            Request::Status,
+            Client { is_admin: false },
+            Some(&managed),
+            &config,
+            &status,
+            &commands,
+        );
+        assert_eq!(status_reply.error, None);
+        assert!(status_reply.managed);
+        assert_eq!(status_reply.server_id, "home");
+        assert_eq!(status_reply.status.host, "192.0.2.10");
+    }
+
+    #[test]
+    fn legacy_mode_still_switches_and_reports_unmanaged() {
+        let config = Mutex::new(Config {
+            server: "ptb".into(),
+            custom: None,
+        });
+        let status = Mutex::new(Status::default());
+        let (tx, rx) = mpsc::channel();
+        let commands = Mutex::new(tx);
+
+        let r = handle_request(
+            Request::SetServer {
+                id: "netnod".into(),
+                accept_unauthenticated: false,
+            },
+            Client { is_admin: false },
+            None,
+            &config,
+            &status,
+            &commands,
+        );
+        assert_eq!(r.error, None);
+        assert!(!r.managed);
+        assert_eq!(r.server_id, "netnod");
+        assert_eq!(Config::load().server, "netnod");
+        assert!(matches!(rx.try_recv(), Ok(Command::SetSource(_))));
+    }
+
+    #[test]
+    fn log_rotation_keeps_one_old_file() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "nts-client-log-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sync.log");
+        fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        let file = OpenOptions::new().append(true).open(&path).ok();
+        let mut log = FileLog { path: path.clone(), file };
+        log.write("new line");
+        let old = path.with_extension("log.old");
+        assert!(old.exists());
+        assert_eq!(fs::metadata(&old).unwrap().len(), MAX_LOG_BYTES + 1);
+        let current = fs::read_to_string(&path).unwrap();
+        assert_eq!(current, "new line\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_rotation_falls_back_when_delete_is_denied() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "nts-client-log-fallback-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sync.log");
+        let old = path.with_extension("log.old");
+        let big = vec![b'x'; MAX_LOG_BYTES as usize + 1];
+        fs::write(&path, &big).unwrap();
+        fs::write(&old, b"previous").unwrap();
+        // A handle that shares read/write but denies delete makes rename fail,
+        // as the hardened ACL does for LocalService.
+        let _deny_delete = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let file = OpenOptions::new().append(true).open(&path).ok();
+        let mut log = FileLog { path: path.clone(), file };
+        log.write("after fallback");
+        assert_eq!(fs::read(&old).unwrap(), big);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after fallback\n");
+        drop(_deny_delete);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

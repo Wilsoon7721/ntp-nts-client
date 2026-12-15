@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use nts_client::client::{fmt_host_port, query_with, resolve, Plain, Protection, Sample};
 use nts_client::packet::LeapIndicator;
 use nts_client::servers::Protocol;
-use nts_client::{clock, nts, nts_ke, service, sync, time};
+use nts_client::{clock, nts, nts_ke, policy, service, sync, time};
 
 const USAGE: &str = "\
 Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts-ke | --sync [-p POLL_SECS]]
@@ -261,6 +261,12 @@ error: no valid replies");
 }
 
 fn run_nts(args: &Args) -> ExitCode {
+    // A policy file (valid or invalid) makes the installed service the only
+    // authority for clock changes. Check before touching privileges or the clock.
+    if args.set && let Err(e) = policy::refuse_clock_change("--nts --set") {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     // Fail before any network work if we won't be allowed to set the clock
     if args.set
         && let Err(e) = clock::enable_privilege()
@@ -317,6 +323,10 @@ fn run_nts(args: &Args) -> ExitCode {
 }
 
 fn run_sync(args: &Args) -> ExitCode {
+    if let Err(e) = policy::refuse_clock_change("--sync") {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     // Ctrl+C ends the process without unwinding, so reset the rate from the handler
     if let Err(e) = clock::reset_rate_on_console_exit() {
         eprintln!("error: {e}");
