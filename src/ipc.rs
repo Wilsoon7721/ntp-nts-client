@@ -77,6 +77,9 @@ pub struct Reply {
     #[serde(default)]
     pub custom: Option<CustomServer>,
     pub status: Status,
+    /// True when an administrator-managed NTS policy controls the source
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// Serves requests until creating a pipe instance fails
@@ -264,6 +267,26 @@ mod tests {
     }
 
     #[test]
+    fn reply_managed_field_is_backward_compatible() {
+        let old_json = r#"{"error":null,"server_id":"cloudflare","custom":null,"status":{"host":"time.cloudflare.com","protocol":"nts","state":"Synced","last_sync":null,"offset_ms":null,"delay_ms":null,"freq_ppm":null,"rate_ppm":null}}"#;
+        let old: Reply = serde_json::from_str(old_json).unwrap();
+        assert!(!old.managed);
+
+        let new = Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status: Status::default(),
+            managed: true,
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""managed":true"#));
+        let back: Reply = serde_json::from_str(&json).unwrap();
+        assert!(back.managed);
+        assert_eq!(back.server_id, "home");
+    }
+
+    #[test]
     fn round_trip_over_a_real_pipe() {
         let name = format!(r"\\.\pipe\nts-client-test-{}", std::process::id());
         let server_name = name.clone();
@@ -280,6 +303,7 @@ mod tests {
                     state: "Synced".into(),
                     ..Status::default()
                 },
+                managed: false,
             })
         });
 

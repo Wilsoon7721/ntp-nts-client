@@ -3,6 +3,61 @@
 Each version's section here is also its GitHub release notes, and what the
 tray's "What's new" link opens.
 
+## Unreleased
+
+- Reject malformed Next Protocol and End of Message records during NTS key exchange.
+- Add `--check-nts <host>`, a read-only end-to-end NTS check that reports the
+  negotiated target, phase offset (positive when the local clock is behind the
+  server), RTT, stratum and a stable phase-specific exit code. It never changes
+  the clock, service, registry or configuration and never falls back to plain NTP.
+- Safely preserve the Windows Time service state across install, start, stop,
+  update and uninstall. The actual start type and running state are recorded
+  in `HKLM` before the first takeover and restored on uninstall unless Windows
+  Time was changed externally; in that case the conflict is reported and
+  nothing is overwritten. A failed service start rolls Windows Time back
+  only after confirming NTS Client has stopped. Older installs without a
+  saved state keep a legacy fallback; repeating an uninstall does not
+  re-enable an originally disabled Windows Time service.
+- Optional administrator-managed `%ProgramData%\nts-client\policy.json` pins
+  the service to ordered NTS-only sources with per-source trust. A valid policy
+  overrides the legacy server selection, marks replies as managed, and rejects
+  server changes over the pipe. An invalid or unreadable policy stops service
+  startup instead of falling back to defaults. `--sync` and `--nts --set`
+  refuse to change the clock while a policy file exists.
+- Install and upgrade harden the data directory, `trust` directory and
+  existing `policy.json` with protected ACLs (SYSTEM/Administrators full,
+  `LOCAL SERVICE` and users unable to modify, delete or replace policy/CA
+  files); removal of the policy restores legacy behaviour after a restart.
+- Log rotation keeps one old log without requiring delete permission on the
+  hardened data directory.
+- Managed policies can pin a source to one private CA with `ca_file` under
+  `%ProgramData%\nts-client\trust`. The filename is validated strictly, the
+  CA bundle is read and validated at policy load, and only that source trusts
+  it; Windows system trust and the Windows store are not used or changed.
+  Missing, unreadable or malformed CA data makes the policy invalid instead of
+  falling back. Sessions and cookies are never shared across trust contexts;
+  changing a CA file requires a service restart.
+- Add `--check-policy <id>`, a read-only check of a concrete managed policy
+  source using the same host and trust anchors as the service. Absent, invalid
+  or unknown policies exit with code 9 without touching the clock, service,
+  registry or configuration.
+- Managed policies may list multiple sources in priority order (the first is
+  the configured favorite; a one-source policy is unchanged). The service
+  starts at the favorite, fails over within the same search pass after two
+  timed-out measurement cycles or immediately after an authentication/packet
+  validation failure, and returns to a higher-priority candidate only after
+  two separate valid background probe cycles. Probe samples are evidence only
+  and are never applied as clock corrections, no quorum or cross-source
+  averaging is used, and the favorite is never overwritten by a fallback.
+- Retries and background probes use capped exponential backoff with jitter
+  (base 64 s poll, cap 1024 s) and honour server RATE/Kiss-o'-Death cooldowns
+  without a blanket poll-rate increase. When all sources are unavailable the
+  service enters holdover, keeps only the calibrated frequency correction and
+  does not invent a last-valid age. Stale results from old generations or
+  requests are discarded, and switching sources preserves frequency while
+  isolating path/phase history and sessions/cookies. Legacy single-source mode
+  is unchanged.
+
 ## 1.0.3
 
 - Starting with Windows now opens NTS Client quietly in the tray, as intended,

@@ -51,8 +51,8 @@ Filename: "{app}\nts-tray.exe"; Flags: nowait runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM nts-tray.exe"; Flags: runhidden; RunOnceId: "StopTray"
-; Also sets Windows Time back to manual start
-Filename: "{app}\nts-client.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
+; The service is removed and Windows Time restored in CurUninstallStepChanged,
+; so a restore conflict or error can be shown instead of hidden.
 
 [UninstallDelete]
 ; Service config and logs
@@ -68,7 +68,8 @@ var
   Code: Integer;
 begin
   Result := '';
-  // Files in use can't be replaced: close the tray and stop the service
+  // Files in use can't be replaced: close the tray and stop the service.
+  // --stop keeps the saved Windows Time state and does not restore W32Time.
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM nts-tray.exe', '', SW_HIDE,
     ewWaitUntilTerminated, Code);
   if FileExists(ExpandConstant('{app}\nts-client.exe')) then
@@ -86,7 +87,9 @@ begin
     Exit;
   WizardForm.StatusLabel.Caption := 'Starting the NTS Client service...';
   ErrorFile := ExpandConstant('{tmp}\service-error.txt');
-  // Registers the service (or updates an existing one), disables Windows Time and starts it
+  // Registers the service (or updates an existing one), records/keeps the
+  // original Windows Time state, disables Windows Time and starts the service;
+  // a failed start rolls Windows Time back (reported through --error-file)
   if not Exec(ExpandConstant('{app}\nts-client.exe'),
       '--install --start --error-file "' + ErrorFile + '"', '', SW_HIDE,
       ewWaitUntilTerminated, Code) or (Code <> 0) then
@@ -100,7 +103,32 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+  ErrorFile: String;
+  Message: AnsiString;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    // Remove the service and restore Windows Time. Show any restore conflict
+    // clearly instead of overwriting an externally changed service.
+    if FileExists(ExpandConstant('{app}\nts-client.exe')) then
+    begin
+      ErrorFile := ExpandConstant('{tmp}\uninstall-error.txt');
+      if not Exec(ExpandConstant('{app}\nts-client.exe'),
+          '--uninstall --error-file "' + ErrorFile + '"', '', SW_HIDE,
+          ewWaitUntilTerminated, Code) or (Code <> 0) then
+      begin
+        if not LoadStringFromFile(ErrorFile, Message) then
+          Message := 'nts-client exited with code ' + IntToStr(Code);
+        SuppressibleMsgBox('The NTS Client service could not be fully removed or ' +
+          'Windows Time could not be restored:' + #13#10#13#10 +
+          String(Message) + #13#10#13#10 +
+          'Check Windows Time (w32time) in services.msc.', mbError, MB_OK, IDOK);
+      end;
+    end;
+    Exit;
+  end;
   if CurUninstallStep <> usPostUninstall then
     Exit;
   // Written by the tray app for whoever ran it; this cleans up the uninstalling user's
