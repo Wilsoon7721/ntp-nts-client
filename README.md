@@ -22,7 +22,7 @@ By default, Windows syncs its clock with plain NTP, whose replies aren't signed.
 
 ## Features
 
-- A **background service** that keeps the clock in sync
+- A **background service** that keeps the clock in sync. Switching servers preserves the learned clock drift but starts a fresh set of offset measurements.
 - A **tray app** showing the time, sync status (offset, delay, drift) and settings
 - **Built-in NTS servers** such as Cloudflare, Netnod, PTB, SIDN Labs, NIC.br and System76 are added by default, with plain NTP and custom servers available after a warning is displayed. Custom servers will try NTS first before falling back to NTP.
 - **Time zone picker** with Windows' automatic time zone capability
@@ -38,7 +38,7 @@ A Windows SmartScreen warning will likely show up as the installer is not code-s
 
 - The programs (`nts-tray.exe` and `nts-client.exe`) are installed to `C:\Program Files\nts-client` by default. Do avoid placing it in your Windows user folder as the service may not have enough permissions to run.
 - Adds the **NTS Client** service which starts with Windows and runs as `LOCAL SERVICE`.
-- Disables the default **Windows Time Service** (w32time) to prevent the service from clashing with the clock time. Uninstalling the application sets the service back.
+- Disables the default **Windows Time Service** (w32time) to prevent the service from clashing with the clock time. Before the first takeover it records Windows Time's actual start type and running state (including an already-disabled or missing service) in an administrator-protected `HKLM` registry value. Uninstalling restores that state, unless Windows Time was changed externally in the meantime: then it is left untouched and the conflict is reported. If starting the NTS service fails, the takeover is rolled back. Stopping the service for an update keeps Windows Time and its saved state as they are. Installs upgraded from a version without this record use a legacy fallback (set Windows Time to manual only if it is still disabled) without claiming that was its original state.
 - Opens the tray app when you sign in (can be disabled in-app)
 - Keeps its settings and program log in `C:\ProgramData\nts-client` (see `sync.log`)
 
@@ -49,6 +49,8 @@ Uninstall from **Settings → Apps**.
 `nts-client.exe` can also check servers directly:
 
 ```powershell
+nts-client --check-nts time.cloudflare.com # read-only end-to-end NTS check
+nts-client --check-policy home            # check the managed policy source
 nts-client time.cloudflare.com --nts      # measure the offset over NTS
 nts-client nts.netnod.se --nts-ke         # show what NTS key exchange negotiates
 nts-client pool.ntp.org                   # plain NTP, for comparison
@@ -57,11 +59,124 @@ nts-client pool.ntp.org                   # plain NTP, for comparison
 From an administrator terminal, `--nts --set` steps the clock once and
 `--sync` keeps it in sync in the foreground. Run `nts-client --help` for every option.
 
+### Read-only NTS check
+
+`--check-nts <host> [-t TIMEOUT_SECS]` runs the same NTS path as the service:
+NTS key exchange on port 4460, then one NTS-authenticated NTP query to the
+negotiated target. It never falls back to plain NTP and never changes the
+clock, service, registry or configuration, so it works without administrator
+rights and while Windows Time is running.
+
+On success it prints the host, negotiated target, phase, phase offset, RTT and
+stratum. The phase offset is positive when this machine's clock is **behind**
+the server (and negative when it is ahead); RTT is the NTP round-trip delay.
+Keys, cookies, raw packets and certificate contents are not printed.
+
+Failures distinguish the phase and use stable exit codes:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK |
+| 2 | Usage or argument error |
+| 3 | DNS resolution failed |
+| 4 | TCP/TLS connection or handshake failed |
+| 5 | NTS key exchange failed |
+| 6 | UDP send/receive failed or timed out |
+| 7 | NTS authentication failed (Unique ID, authenticator, AEAD, NAK) |
+| 8 | NTP packet validation failed (decode, mode, stratum, leap, timestamp) |
+| 9 | Policy/CA configuration error for `--check-policy` (absent, invalid or unknown ID) |
+
+`--check-policy <id> [-t TIMEOUT_SECS]` runs the same read-only check for the
+source with that exact ID in the administrator-managed policy. It uses the
+host and trust anchors (Windows system trust or the source's `ca_file`) that
+the service derives from the same file, so a private CA is checked exactly as
+the service uses it. If `policy.json` is absent, invalid, or has no such ID,
+the command prints the configuration error and exits with code 9 without any
+network check, clock change, fallback to plain NTP, or service/config change.
+`--check-nts` keeps using Windows system trust only.
+
+## Administrator-Managed Policy
+
+Administrators can pin the service to an NTS-only source with
+`C:\ProgramData\nts-client\policy.json`. The file is optional and read by the
+service at startup, by `--start`, and by the read-only `--check-policy`
+command; it is never edited by the tray, the service, or the named-pipe API.
+
+```json
+{
+  "version": 1,
+  "sources": [
+    { "id": "home", "host": "192.0.2.10", "ca_file": "home-root.pem" }
+  ]
+}
+```
+
+- `version` must be `1`. `sources` must contain exactly one entry in this
+  version; `id` is a short, stable ASCII identifier (letters, digits, `-`, `_`,
+  at most 32 characters), and `host` is a DNS name or IPv4/IPv6 literal without
+  URL scheme, path, port, brackets or whitespace. Unknown fields, duplicate
+  IDs/targets (case-insensitive), empty lists, other versions, and files over
+  64 KiB are rejected.
+- Without `ca_file`, the source uses Windows system trust exactly as before.
+  With `ca_file`, **only that CA bundle** authenticates this source's NTS-KE
+  server. The Windows certificate store is neither consulted nor modified, and
+  the other sources, if any in a later version, keep their own trust context.
+  TLS identity is still the configured `host`; an IP literal requires a
+  matching IP SAN in the server certificate.
+- `ca_file` is a bare filename directly under
+  `C:\ProgramData\nts-client\trust` (for example `home-root.pem`), never a
+  path. Absolute, UNC, drive/device, ADS (`:`), separator, `..`, leading or
+  trailing dot/space, control-character and Windows reserved device names are
+  rejected, as are reparse points/symlinks for the trust directory or file.
+  The directory must exist and the resolved file must stay directly inside it.
+- CA contents are read and validated when `policy.json` is loaded, before any
+  network connection: missing, unreadable, directory, empty, oversized (over
+  256 KiB), malformed PEM/DER, unsupported PEM blocks or data without a valid
+  X.509 certificate make the policy `Invalid`. There is no silent fallback to
+  system trust. PEM `CERTIFICATE` blocks and a single raw DER certificate are
+  accepted; private keys are never read or logged. Certificate contents are
+  not written to status or logs.
+- After changing a CA file (or `policy.json`), restart the service; the policy
+  and CA are only read at service startup and by `--start`/`--check-policy`.
+  A runtime certificate error (for example an expired server certificate)
+  affects only the source using that trust context.
+- **Valid policy:** the service uses that NTS source, ignores
+  `config.json` for the active source, reports `managed: true` over the pipe
+  (the service ID is the policy `id`), and rejects `SetServer` and `SetCustom`
+  regardless of `accept_unauthenticated` or client admin rights. Change the
+  file as an administrator and restart the service to apply it.
+- **Invalid or unreadable policy:** the service does not start and does not
+  fall back to legacy defaults or correct the clock. `--start` fails with the
+  reason, the installer shows it, and the reason is written to `sync.log`.
+- **Removing the policy** and restarting the service restores normal legacy
+  `config.json` behaviour.
+- While `policy.json` exists (valid or invalid), the clock-changing CLI
+  commands `--sync` and `--nts --set` refuse to run. Read-only `--nts` and
+  `--nts-ke` queries remain available.
+
+On new installs and upgrades, the installer's `--install` step applies
+protected Windows ACLs to the data directory, `trust`, and an existing
+`policy.json`: SYSTEM and Administrators have full control (and ownership when
+elevated), `LOCAL SERVICE` and interactive users get read-only access to the
+directory and policy/CA files and cannot create, modify, delete, or replace
+them, and the parent grants no delete-child right. Pre-created directories and
+service files are hardened too, but a pre-existing `policy.json` or CA file
+owned by any account other than SYSTEM, Administrators or the installing
+account is refused instead of adopted; the service and `--check-policy` apply
+the same owner check when loading. The installer pre-creates `config.json`, `sync.log`
+and `sync.log.old` with explicit writable ACLs for `LOCAL SERVICE` (write and
+append, no delete), so legacy settings and log rotation keep working without
+granting blanket write in the data directory. Local administrators and SYSTEM
+remain trusted; this is not a defence against a compromised administrator
+account.
+
 ## Security
 
 - Plain NTP needs explicit consent in the tray. Custom servers can only be set from an **administrator account**.
 - The tray talks to the service over a local named pipe that remote machines can't access.
-- NTS certificates are checked against Windows' own certificate store.
+- NTS certificates are checked against Windows' own certificate store, or for
+  a managed source with `ca_file`, only against that validated private CA.
+- An administrator-managed policy locks the active source and disables manual selection and clock-changing CLI commands.
 - Updates are only installed if the download matches the SHA-256 that GitHub records for the release file
 
 ## Building

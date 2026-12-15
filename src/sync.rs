@@ -12,17 +12,23 @@ use serde::{Deserialize, Serialize};
 use crate::client::{fmt_host_port, query_with, resolve, ClientError, Plain, Protection, Sample};
 use crate::discipline::{Action, Discipline};
 use crate::nts::{NtsError, NtsSession};
+use crate::nts_ke::TrustContext;
 use crate::servers::Protocol;
 use crate::{clock, nts_ke, time};
 
 /// Where log lines go
 pub type Log<'a> = &'a mut dyn FnMut(&str);
 
-/// What to sync to: `host`, `host:port` or `[v6]:port`
+/// What to sync to: `host`, `host:port` or `[v6]:port`.
+///
+/// The trust context is part of the identity: the same host with different
+/// anchors is a different source, so sessions, cookies and discipline history
+/// are never shared across trust contexts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub host: String,
     pub protocol: Protocol,
+    pub trust: TrustContext,
 }
 
 pub struct SyncConfig {
@@ -119,24 +125,35 @@ enum Session {
     Plain(SocketAddr),
 }
 
+/// Do not signal readiness to the SCM until both clock checks have passed.
+fn finish_startup(
+    w32time_running: Result<bool, String>,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if w32time_running? {
+        return Err(
+            "the Windows Time service is running and would fight over the clock. \
+             Stop it first (elevated terminal): net stop w32time"
+                .into(),
+        );
+    }
+    ready()
+}
+
 pub fn run(
     config: SyncConfig,
     control: &Control,
     status: &Mutex<Status>,
     log: Log,
+    ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    clock::enable_privilege().map_err(|e| e.to_string())?;
-    match clock::w32time_running() {
-        Ok(false) => {}
-        Ok(true) => {
-            return Err(
-                "the Windows Time service is running and would fight over the clock. \
-                 Stop it first (elevated terminal): net stop w32time"
-                    .into(),
-            );
-        }
-        Err(e) => return Err(format!("could not check the Windows Time service: {e}")),
-    }
+    let w32time_running = clock::enable_privilege()
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            clock::w32time_running()
+                .map_err(|e| format!("could not check the Windows Time service: {e}"))
+        });
+    finish_startup(w32time_running, ready)?;
     let _guard = RateGuard;
 
     let mut source = config.source.clone();
@@ -147,7 +164,12 @@ pub fn run(
 
     loop {
         if let Some(new) = control.switch.borrow_mut().take() {
-            // The clock's drift doesn't depend on the server, so keep the discipline
+            if new != source {
+                clock::set_rate(discipline.change_source()).map_err(|e| e.to_string())?;
+                if let Ok(mut st) = status.lock() {
+                    st.rate_ppm = Some(discipline.rate() * 1e6);
+                }
+            }
             source = new;
             session = None;
             announce(&source, &config, status, log);
@@ -257,9 +279,15 @@ fn connect(
         Ok(hp) => hp,
         Err(e) => return fail(log, e),
     };
-    let keys = match nts_ke::key_exchange_with_retries(&host, port, config.timeout, |n, e| {
-        line(log, format_args!("NTS-KE attempt {n} failed: {e}, retrying"));
-    }) {
+    let keys = match nts_ke::key_exchange_with_retries(
+        &host,
+        port,
+        config.timeout,
+        &source.trust,
+        |n, e| {
+            line(log, format_args!("NTS-KE attempt {n} failed: {e}, retrying"));
+        },
+    ) {
         Ok(k) => k,
         Err(e) => return fail(log, format!("NTS-KE with {host}:{port} failed: {e}")),
     };
@@ -369,4 +397,43 @@ fn apply(
         st.rate_ppm = Some(discipline.rate() * 1e6);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestCa;
+
+    #[test]
+    fn service_readiness_requires_successful_clock_checks() {
+        let denied = clock::ClockError::NoPrivilege.to_string();
+        let premature = || -> Result<(), String> {
+            panic!("must not report Running before successful clock checks")
+        };
+        let error = finish_startup(Err(denied.clone()), premature).unwrap_err();
+        assert_eq!(error, denied);
+        assert!(finish_startup(Ok(true), premature).is_err());
+        let error = finish_startup(Ok(false), || Err("SCM rejected Running".into())).unwrap_err();
+        assert_eq!(error, "SCM rejected Running");
+    }
+
+    #[test]
+    fn same_host_with_different_trust_is_a_different_source() {
+        let ca = TestCa::new();
+        let system = Source {
+            host: "192.0.2.10".into(),
+            protocol: Protocol::Nts,
+            trust: TrustContext::System,
+        };
+        let private = Source {
+            host: "192.0.2.10".into(),
+            protocol: Protocol::Nts,
+            trust: TrustContext::private_ca(vec![ca.cert_der.clone()]).unwrap(),
+        };
+        assert_ne!(system, private);
+        assert_eq!(private, private.clone());
+        // A switch to the same host with another trust context takes the
+        // change_source path and clears the session/cookie state in run().
+        assert_eq!(system.host, private.host);
+    }
 }
