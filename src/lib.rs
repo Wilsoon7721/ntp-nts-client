@@ -1,18 +1,25 @@
+pub mod acl;
 pub mod autostart;
+pub mod check;
 pub mod client;
 pub mod clock;
 pub mod config;
 pub mod discipline;
 pub mod ipc;
+pub mod network_watch;
 pub mod nts;
 pub mod nts_ke;
 pub mod packet;
+pub mod policy;
 pub mod probe;
 pub mod registry;
+pub mod selection;
 pub mod servers;
 pub mod service;
 pub mod sync;
 pub mod time;
 pub mod timezone;
+#[cfg(test)]
+pub mod test_support;
 pub mod tzdetect;
 pub mod update;

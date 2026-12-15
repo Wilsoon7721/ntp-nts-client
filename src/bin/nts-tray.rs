@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use nts_client::autostart;
 use nts_client::config::CUSTOM_ID;
 use nts_client::ipc::{self, Reply, Request};
+use nts_client::nts_ke::TrustContext;
 use nts_client::probe::{self, Probe};
 use nts_client::servers::{self, Protocol, Server};
 use nts_client::service;
@@ -1070,7 +1071,7 @@ impl TrayApp {
             let slot = Arc::new(Mutex::new(None));
             let (host, out, ctx) = (input.trim().to_string(), slot.clone(), ctx.clone());
             thread::spawn(move || {
-                let result = probe::probe(&host, PROBE_TIMEOUT);
+                let result = probe::probe(&host, PROBE_TIMEOUT, &TrustContext::System);
                 if let Ok(mut r) = out.lock() {
                     *r = Some(result);
                 }
