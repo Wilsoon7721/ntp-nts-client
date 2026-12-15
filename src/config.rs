@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::nts_ke::TrustContext;
 use crate::servers::{self, Protocol};
 use crate::sync::Source;
 
@@ -64,12 +65,14 @@ impl Config {
             return Source {
                 host: c.host.clone(),
                 protocol: c.protocol,
+                trust: TrustContext::System,
             };
         }
         let server = servers::find(&self.server).unwrap_or_else(servers::default_server);
         Source {
             host: server.host.into(),
             protocol: server.protocol,
+            trust: TrustContext::System,
         }
     }
 }
@@ -84,11 +87,38 @@ pub fn valid_host(host: &str) -> bool {
 }
 
 /// `%ProgramData%\nts-client`, also where the service log goes
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
         .join("nts-client")
+}
+
+/// Keep service unit tests off the machine's live settings, without changing
+/// the process-wide ProgramData environment for parallel tests.
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    thread_local! {
+        static DIR: TestDir = {
+            let path = std::env::temp_dir().join(format!(
+                "nts-client-config-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir(&path).unwrap();
+            TestDir(path)
+        };
+    }
+    DIR.with(|dir| dir.0.clone())
 }
 
 fn path() -> PathBuf {

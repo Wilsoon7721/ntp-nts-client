@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::fs;
 use std::path::PathBuf;
@@ -32,9 +32,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use nts_client::autostart;
 use nts_client::config::CUSTOM_ID;
 use nts_client::ipc::{self, Reply, Request};
+use nts_client::nts_ke::TrustContext;
 use nts_client::probe::{self, Probe};
 use nts_client::servers::{self, Protocol, Server};
 use nts_client::service;
+use nts_client::sync::Status;
 use nts_client::timezone::{self, Zone};
 use nts_client::tzdetect;
 use nts_client::update::{self, Release, Version};
@@ -52,6 +54,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ACCENT: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
 const GOOD: Color32 = Color32::from_rgb(0x22, 0xa0, 0x5b);
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x8e, 0x0b);
+const HOLD: Color32 = Color32::from_rgb(0xc8, 0x5a, 0x1e);
 const BAD: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 
 fn main() -> eframe::Result {
@@ -376,7 +379,19 @@ impl TrayApp {
         let _ = self.requests.send(request);
     }
 
+    /// True while the service reports an administrator-managed policy lock
+    fn managed(&self) -> bool {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.reply.as_ref().map(is_managed_reply))
+            .unwrap_or(false)
+    }
+
     fn use_listed(&self, server: &Server, accept_unauthenticated: bool) {
+        if self.managed() {
+            return;
+        }
         self.send(
             server.id,
             Request::SetServer {
@@ -387,6 +402,9 @@ impl TrayApp {
     }
 
     fn use_custom(&self, host: String, protocol: Protocol) {
+        if self.managed() {
+            return;
+        }
         self.send(
             CUSTOM_ID,
             Request::SetCustom {
@@ -618,6 +636,7 @@ impl eframe::App for TrayApp {
                 }
             };
         let connected = unreachable.is_none() && reply.is_some();
+        let managed = reply.as_ref().is_some_and(is_managed_reply);
         let update_state = self
             .update
             .lock()
@@ -679,24 +698,34 @@ impl eframe::App for TrayApp {
         if let Some(action) = action {
             self.run_helper(ui.ctx(), action);
         }
-        match picked {
-            Some(Pick::Listed(server)) if server.protocol == Protocol::Nts => {
-                self.use_listed(server, false)
-            }
-            Some(Pick::Listed(server)) => self.use_ntp(NtpChoice::Listed(server)),
-            Some(Pick::SavedCustom(host, Protocol::Nts)) => self.use_custom(host, Protocol::Nts),
-            Some(Pick::SavedCustom(host, Protocol::Ntp)) => self.use_ntp(NtpChoice::Custom(host)),
-            Some(Pick::NewCustom) => {
-                self.dialog = Dialog::Custom {
-                    input: String::new(),
-                    checking: None,
-                    failed: None,
+        if managed {
+            // A managed policy can arrive after a dialog was opened: close it
+            // and never send a source change while the lock is reported.
+            self.dialog = Dialog::None;
+        } else {
+            match picked {
+                Some(Pick::Listed(server)) if server.protocol == Protocol::Nts => {
+                    self.use_listed(server, false)
                 }
+                Some(Pick::Listed(server)) => self.use_ntp(NtpChoice::Listed(server)),
+                Some(Pick::SavedCustom(host, Protocol::Nts)) => {
+                    self.use_custom(host, Protocol::Nts)
+                }
+                Some(Pick::SavedCustom(host, Protocol::Ntp)) => {
+                    self.use_ntp(NtpChoice::Custom(host))
+                }
+                Some(Pick::NewCustom) => {
+                    self.dialog = Dialog::Custom {
+                        input: String::new(),
+                        checking: None,
+                        failed: None,
+                    }
+                }
+                None => {}
             }
-            None => {}
         }
 
-        self.dialogs(ui.ctx());
+        self.dialogs(ui.ctx(), managed);
 
         // Tick the clock on the next second
         let ms_into_second = SystemTime::now()
@@ -951,7 +980,11 @@ impl TrayApp {
         );
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(&mut self, ctx: &egui::Context, managed: bool) {
+        if managed {
+            self.dialog = Dialog::None;
+            return;
+        }
         match std::mem::replace(&mut self.dialog, Dialog::None) {
             Dialog::None => {}
             Dialog::Custom {
@@ -1070,7 +1103,7 @@ impl TrayApp {
             let slot = Arc::new(Mutex::new(None));
             let (host, out, ctx) = (input.trim().to_string(), slot.clone(), ctx.clone());
             thread::spawn(move || {
-                let result = probe::probe(&host, PROBE_TIMEOUT);
+                let result = probe::probe(&host, PROBE_TIMEOUT, &TrustContext::System);
                 if let Ok(mut r) = out.lock() {
                     *r = Some(result);
                 }
@@ -1339,6 +1372,444 @@ fn system_time(get: unsafe extern "system" fn(*mut SYSTEMTIME)) -> SYSTEMTIME {
     st
 }
 
+/// Display limits keep long IDs, hostnames and reasons from overflowing.
+const ID_DISPLAY_CHARS: usize = 28;
+const HOST_DISPLAY_CHARS: usize = 48;
+const REASON_DISPLAY_CHARS: usize = 120;
+const BADGE_DISPLAY_CHARS: usize = 48;
+/// The default poll is 64 s. Older than three poll intervals without a fresh
+/// applied measurement is not presented as currently healthy authentication.
+const FRESH_AGE_LIMIT_S: f64 = 192.0;
+
+/// Tone maps directly to the four existing status colours plus two distinct
+/// states, so searching/fallback/holdover/error cannot collapse into "good".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Warn,
+    Hold,
+    Bad,
+    Search,
+    Neutral,
+}
+
+impl Tone {
+    fn color(self) -> Color32 {
+        match self {
+            Tone::Good => GOOD,
+            Tone::Warn => WARN,
+            Tone::Hold => HOLD,
+            Tone::Bad => BAD,
+            Tone::Search => ACCENT,
+            Tone::Neutral => Color32::GRAY,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionKind {
+    Searching,
+    Synchronized,
+    Fallback,
+    Holdover,
+    Error,
+    Unknown,
+}
+
+impl SelectionKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("searching") => Self::Searching,
+            Some("synchronized") => Self::Synchronized,
+            Some("fallback") => Self::Fallback,
+            Some("holdover") => Self::Holdover,
+            Some("error") => Self::Error,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BadgeModel {
+    text: String,
+    nts: bool,
+    tone: Tone,
+}
+
+/// Pure presentation of one status reply, independent of egui layout.
+#[derive(Debug, Clone, PartialEq)]
+struct StatusModel {
+    tone: Tone,
+    title: String,
+    badge: Option<BadgeModel>,
+    /// Reply came from an older service without structured selection fields.
+    limited: bool,
+    /// Last valid measurement is older than [`FRESH_AGE_LIMIT_S`].
+    stale: bool,
+    host: Option<String>,
+    favorite: Option<String>,
+    active: Option<String>,
+    last_success: Option<String>,
+    reason: Option<String>,
+    reason_tone: Tone,
+    offset: Option<String>,
+    rtt: Option<String>,
+    stratum: Option<String>,
+    drift: Option<String>,
+    age: Option<String>,
+    next_check: Option<String>,
+    legacy_last_sync: Option<f64>,
+}
+
+/// Managed when either the compatibility flag or the mode field says so.
+fn is_managed_reply(reply: &Reply) -> bool {
+    reply.managed || reply.status.mode.as_deref() == Some("managed")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceGate {
+    Managed,
+    Disconnected,
+    Pending,
+    Allowed,
+}
+
+/// Decides whether manual source actions are available at all.
+fn source_gate(reply: Option<&Reply>, connected: bool, pending: bool) -> SourceGate {
+    if reply.is_some_and(is_managed_reply) {
+        SourceGate::Managed
+    } else if !connected || reply.is_none() {
+        SourceGate::Disconnected
+    } else if pending {
+        SourceGate::Pending
+    } else {
+        SourceGate::Allowed
+    }
+}
+
+fn selection_allowed(gate: SourceGate) -> bool {
+    gate == SourceGate::Allowed
+}
+
+fn custom_probe_allowed(gate: SourceGate) -> bool {
+    gate == SourceGate::Allowed
+}
+
+fn elide(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn format_offset(value: Option<f64>) -> Option<String> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:+.2} ms"))
+}
+
+fn format_rtt(value: Option<f64>) -> Option<String> {
+    value
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| format!("{v:.1} ms"))
+}
+
+fn format_drift(value: Option<f64>) -> Option<String> {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:+.2} ppm"))
+}
+
+fn format_stratum(value: Option<u8>) -> Option<String> {
+    value.map(|v| v.to_string())
+}
+
+fn format_age(age_s: Option<f64>) -> Option<String> {
+    let a = age_s.filter(|a| a.is_finite() && *a >= 0.0)?;
+    Some(if a < 1.0 {
+        "<1 s ago".into()
+    } else if a < 60.0 {
+        format!("{a:.0} s ago")
+    } else if a < 3600.0 {
+        format!("{:.0} min ago", a / 60.0)
+    } else if a < 86_400.0 {
+        format!("{:.1} h ago", a / 3600.0)
+    } else {
+        format!("{:.1} d ago", a / 86_400.0)
+    })
+}
+
+fn format_next_check(seconds: Option<f64>) -> Option<String> {
+    let s = seconds.filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(if s < 1.0 {
+        "now".into()
+    } else if s < 60.0 {
+        format!("in {s:.0} s")
+    } else if s < 3600.0 {
+        format!("in {:.0} min", s / 60.0)
+    } else {
+        format!("in {:.1} h", s / 3600.0)
+    })
+}
+
+fn format_switch_reason(reason: Option<&str>) -> Option<String> {
+    let raw = reason?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let human = match raw {
+        "initial" => "Initial source selection",
+        "timeout-failover" => "Preferred source timed out",
+        "authentication-failover" => "Preferred source failed authentication",
+        "rate-limited-failover" => "Preferred source rate-limited the client",
+        "higher-priority-recovered" => "Higher-priority source recovered",
+        "all-sources-unavailable" => "All sources unavailable; holding frequency",
+        "reconfigured" => "Configuration changed",
+        "network-changed" => "Network changed",
+        _ => return Some(elide(raw, REASON_DISPLAY_CHARS)),
+    };
+    Some(elide(&format!("{human} ({raw})"), REASON_DISPLAY_CHARS))
+}
+
+fn has_structured_status(status: &Status) -> bool {
+    status.selection_state.is_some()
+        || status.favorite_id.is_some()
+        || status.active_id.is_some()
+        || status.last_success_id.is_some()
+        || status.last_valid_age_s.is_some()
+        || status.stratum.is_some()
+        || status.correction_state.is_some()
+}
+
+fn auth_badge(
+    protocol: Option<Protocol>,
+    healthy: bool,
+    fresh_fallback: bool,
+    error: bool,
+    age: Option<f64>,
+    legacy: bool,
+) -> Option<BadgeModel> {
+    match protocol? {
+        Protocol::Nts => {
+            let (text, tone) = if healthy {
+                ("NTS · authenticated".to_string(), Tone::Good)
+            } else if fresh_fallback {
+                ("NTS · authenticated fallback".to_string(), Tone::Warn)
+            } else if let Some(label) = format_age(age) {
+                (
+                    format!("NTS · last valid {label}"),
+                    if error { Tone::Bad } else { Tone::Warn },
+                )
+            } else if legacy {
+                ("NTS · no fresh measurement".to_string(), Tone::Warn)
+            } else if error {
+                ("NTS · no valid measurement".to_string(), Tone::Bad)
+            } else {
+                (
+                    "NTS · awaiting authenticated measurement".to_string(),
+                    Tone::Neutral,
+                )
+            };
+            Some(BadgeModel {
+                text: elide(&text, BADGE_DISPLAY_CHARS),
+                nts: true,
+                tone,
+            })
+        }
+        Protocol::Ntp => Some(BadgeModel {
+            text: "NTP · unauthenticated".into(),
+            nts: false,
+            tone: Tone::Warn,
+        }),
+    }
+}
+
+fn status_model(status: &Status) -> StatusModel {
+    let legacy_state_healthy = matches!(
+        status.state.as_str(),
+        "Synced" | "Measuring drift" | "Stepped the clock"
+    );
+    let host = (!status.host.is_empty()).then(|| elide(&status.host, HOST_DISPLAY_CHARS));
+    let offset = format_offset(status.offset_ms);
+    let delay = format_rtt(status.delay_ms);
+    let drift = format_drift(status.freq_ppm);
+
+    if !has_structured_status(status) {
+        let legacy_healthy = legacy_state_healthy
+            && status.protocol == Some(Protocol::Nts)
+            && status.last_sync.is_some();
+        let tone = if legacy_healthy {
+            Tone::Good
+        } else {
+            Tone::Warn
+        };
+        return StatusModel {
+            tone,
+            title: elide(&status.state, 64),
+            badge: auth_badge(
+                status.protocol,
+                legacy_healthy,
+                false,
+                false,
+                None,
+                true,
+            ),
+            limited: true,
+            stale: false,
+            host,
+            favorite: None,
+            active: None,
+            last_success: None,
+            reason: None,
+            reason_tone: Tone::Neutral,
+            offset,
+            rtt: delay,
+            stratum: None,
+            drift,
+            age: None,
+            next_check: None,
+            legacy_last_sync: status.last_sync,
+        };
+    }
+
+    let kind = SelectionKind::parse(status.selection_state.as_deref());
+    let age = format_age(status.last_valid_age_s);
+    let stale = status
+        .last_valid_age_s
+        .is_some_and(|a| a.is_finite() && a > FRESH_AGE_LIMIT_S);
+    let fresh_age = status
+        .last_valid_age_s
+        .is_some_and(|a| a.is_finite() && (0.0..=FRESH_AGE_LIMIT_S).contains(&a));
+    let correction = status.correction_state.as_deref();
+    let correction_pending = correction == Some("pending-large-correction");
+    let correction_manual = correction == Some("manual-needed");
+    let correction_measuring = correction == Some("measuring");
+    let confirmed = legacy_state_healthy
+        && fresh_age
+        && !correction_pending
+        && !correction_manual
+        && !correction_measuring
+        && correction.is_none_or(|value| value == "synchronized");
+    let healthy = kind == SelectionKind::Synchronized
+        && confirmed
+        && status.protocol == Some(Protocol::Nts);
+    let (tone, title, reason_tone) = if correction_manual {
+        (
+            Tone::Bad,
+            "Manual correction needed".to_string(),
+            Tone::Bad,
+        )
+    } else if correction_pending {
+        (Tone::Warn, "Large correction pending".to_string(), Tone::Warn)
+    } else if correction_measuring && kind == SelectionKind::Synchronized {
+        (Tone::Warn, "Measuring clock drift".to_string(), Tone::Warn)
+    } else {
+        match kind {
+            SelectionKind::Synchronized if healthy => {
+                (Tone::Good, "Synchronized".to_string(), Tone::Neutral)
+            }
+            SelectionKind::Synchronized if confirmed => (
+                Tone::Warn,
+                "Synchronized · authentication unconfirmed".to_string(),
+                Tone::Warn,
+            ),
+            SelectionKind::Synchronized => (
+                Tone::Warn,
+                if stale {
+                    "Synchronized · status stale".to_string()
+                } else {
+                    "Synchronization unconfirmed".to_string()
+                },
+                Tone::Warn,
+            ),
+            SelectionKind::Fallback => (Tone::Warn, "Fallback source active".to_string(), Tone::Warn),
+            SelectionKind::Holdover => (
+                Tone::Hold,
+                "Holdover · no fresh measurement".to_string(),
+                Tone::Hold,
+            ),
+            SelectionKind::Error => (Tone::Bad, "Source selection error".to_string(), Tone::Bad),
+            SelectionKind::Searching => (
+                Tone::Search,
+                "Searching for a source".to_string(),
+                Tone::Search,
+            ),
+            SelectionKind::Unknown => (
+                if status.selection_state.is_none() {
+                    Tone::Neutral
+                } else {
+                    Tone::Warn
+                },
+                if status.selection_state.is_none() {
+                    "Waiting for selection status".to_string()
+                } else {
+                    "Unknown selection state".to_string()
+                },
+                Tone::Neutral,
+            ),
+        }
+    };
+    let mut reason = format_switch_reason(status.switch_reason.as_deref());
+    let correction_reason = if correction_pending {
+        Some("Large offset awaiting consistent measurements of this source; not applied")
+    } else if correction_manual {
+        Some("Offset is too large for an automatic step; correct the clock manually.")
+    } else {
+        None
+    };
+    if let Some(correction_reason) = correction_reason {
+        reason = Some(match reason {
+            Some(switch_reason) => format!("{correction_reason}; {switch_reason}"),
+            None => correction_reason.to_string(),
+        });
+    }
+    if reason.is_none() && kind == SelectionKind::Fallback {
+        reason = Some("Fallback active; no switch reason reported".into());
+    }
+    let badge = auth_badge(
+        status.protocol,
+        healthy,
+        kind == SelectionKind::Fallback && confirmed,
+        kind == SelectionKind::Error,
+        status.last_valid_age_s,
+        false,
+    );
+    StatusModel {
+        tone,
+        title,
+        badge,
+        limited: false,
+        stale,
+        host,
+        favorite: status
+            .favorite_id
+            .as_deref()
+            .map(|s| elide(s, ID_DISPLAY_CHARS)),
+        active: status
+            .active_id
+            .as_deref()
+            .map(|s| elide(s, ID_DISPLAY_CHARS)),
+        last_success: status
+            .last_success_id
+            .as_deref()
+            .map(|s| elide(s, ID_DISPLAY_CHARS)),
+        reason,
+        reason_tone,
+        offset,
+        rtt: delay,
+        stratum: format_stratum(status.stratum),
+        drift,
+        age,
+        next_check: format_next_check(status.next_check_in_s),
+        legacy_last_sync: None,
+    }
+}
+
 /// The service's state
 fn status(
     ui: &mut egui::Ui,
@@ -1352,52 +1823,122 @@ fn status(
         return service_down(ui, unreachable, svc, helper);
     };
 
-    let s = &reply.status;
-    let healthy = matches!(
-        s.state.as_str(),
-        "Synced" | "Measuring drift" | "Stepped the clock"
-    );
+    let model = status_model(&reply.status);
     ui.horizontal(|ui| {
-        dot(ui, if healthy { GOOD } else { WARN });
-        ui.label(RichText::new(&s.state).size(16.0).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(p) = s.protocol {
-                badge(ui, p);
-            }
-        });
+        dot(ui, model.tone.color());
+        ui.label(RichText::new(&model.title).size(16.0).strong());
     });
-    if !s.host.is_empty() {
-        ui.label(RichText::new(&s.host).weak());
+    ui.horizontal_wrapped(|ui| {
+        if let Some(badge) = &model.badge {
+            badge_view(ui, badge);
+        }
+        if let Some(host) = &model.host {
+            ui.label(RichText::new(host).weak())
+                .on_hover_text(&reply.status.host);
+        }
+    });
+
+    if model.limited {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(icon(Icon::TriangleAlert).small().color(WARN));
+            ui.label(
+                RichText::new(
+                    "Limited status from an older service: selection state, source IDs, \
+                     age and stratum are unavailable.",
+                )
+                .small()
+                .color(WARN),
+            );
+        });
+    } else {
+        if model.favorite.is_some() || model.active.is_some() || model.last_success.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Favorite: {}",
+                        model.favorite.as_deref().unwrap_or("—")
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Active: {}",
+                        model.active.as_deref().unwrap_or("—")
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if let Some(last) = &model.last_success {
+                    if Some(last.as_str()) != model.active.as_deref() {
+                        ui.label(
+                            RichText::new(format!("Last success: {last}"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                }
+            });
+        }
+        if let Some(reason) = &model.reason {
+            let text = RichText::new(reason).small();
+            if model.reason_tone == Tone::Neutral {
+                ui.label(text.weak());
+            } else {
+                ui.label(text.color(model.reason_tone.color()));
+            }
+        }
     }
 
     ui.add_space(4.0);
-    ui.columns(3, |cols| {
-        stat(
-            &mut cols[0],
-            "Offset",
-            s.offset_ms.map(|o| format!("{o:+.2} ms")),
-        );
-        stat(
-            &mut cols[1],
-            "Delay",
-            s.delay_ms.map(|d| format!("{d:.1} ms")),
-        );
-        stat(
-            &mut cols[2],
-            "Drift",
-            s.freq_ppm.map(|f| format!("{f:+.2} ppm")),
-        );
-    });
-    if let Some(t) = s.last_sync {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(t);
-        ui.label(
-            RichText::new(format!("Last checked {:.0} s ago", (now - t).max(0.0)))
-                .small()
-                .weak(),
-        );
+    if model.limited {
+        ui.columns(3, |cols| {
+            stat(&mut cols[0], "Offset", model.offset.clone());
+            stat(&mut cols[1], "Delay", model.rtt.clone());
+            stat(&mut cols[2], "Drift", model.drift.clone());
+        });
+        if let Some(t) = model.legacy_last_sync {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(t);
+            ui.label(
+                RichText::new(format!("Last checked {:.0} s ago", (now - t).max(0.0)))
+                    .small()
+                    .weak(),
+            );
+        }
+    } else {
+        ui.columns(3, |cols| {
+            stat(&mut cols[0], "Offset", model.offset.clone());
+            stat(&mut cols[1], "RTT", model.rtt.clone());
+            stat(&mut cols[2], "Stratum", model.stratum.clone());
+        });
+        ui.horizontal_wrapped(|ui| {
+            match &model.age {
+                Some(age) => {
+                    let text = RichText::new(format!("Last valid {age}")).small();
+                    if model.stale {
+                        ui.label(text.color(WARN));
+                    } else {
+                        ui.label(text.weak());
+                    }
+                }
+                None => {
+                    ui.label(
+                        RichText::new("No valid measurement since service start")
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+            if let Some(drift) = &model.drift {
+                ui.label(RichText::new(format!("Drift {drift}")).small().weak());
+            }
+            if let Some(next) = &model.next_check {
+                ui.label(RichText::new(format!("Next check {next}")).small().weak());
+            }
+        });
     }
     if w32time_disabled == Some(false) {
         return w32time_warning(ui, helper);
@@ -1591,11 +2132,13 @@ fn dot(ui: &mut egui::Ui, colour: Color32) {
     ui.painter().circle_filled(rect.center(), 5.0, colour);
 }
 
-fn badge(ui: &mut egui::Ui, protocol: Protocol) {
-    let (glyph, text, colour) = match protocol {
-        Protocol::Nts => (Icon::ShieldCheck, "NTS · authenticated", GOOD),
-        Protocol::Ntp => (Icon::ShieldAlert, "NTP · unauthenticated", WARN),
+fn badge_view(ui: &mut egui::Ui, badge: &BadgeModel) {
+    let glyph = if badge.nts {
+        Icon::ShieldCheck
+    } else {
+        Icon::ShieldAlert
     };
+    let colour = badge.tone.color();
     egui::Frame::new()
         .fill(colour.gamma_multiply(0.18))
         .corner_radius(CornerRadius::same(10))
@@ -1613,7 +2156,7 @@ fn badge(ui: &mut egui::Ui, protocol: Protocol) {
                 0.0,
                 format(FontFamily::Name("icons".into()), 13.0),
             );
-            job.append(text, 5.0, format(FontFamily::Proportional, 12.0));
+            job.append(&badge.text, 5.0, format(FontFamily::Proportional, 12.0));
             ui.label(job);
         });
 }
@@ -1626,6 +2169,14 @@ enum Pick {
     NewCustom,
 }
 
+fn selected_protocol(reply: &Reply) -> Option<Protocol> {
+    if reply.server_id == CUSTOM_ID {
+        reply.custom.as_ref().map(|custom| custom.protocol)
+    } else {
+        servers::find(&reply.server_id).map(|server| server.protocol)
+    }
+}
+
 fn server_picker(
     ui: &mut egui::Ui,
     reply: Option<&Reply>,
@@ -1633,6 +2184,23 @@ fn server_picker(
     pending: Option<&str>,
 ) -> Option<Pick> {
     caption(ui, "Time server");
+    if reply.is_some_and(is_managed_reply) {
+        ui.horizontal(|ui| {
+            ui.label(icon(Icon::Lock).color(ACCENT));
+            ui.label(RichText::new("Managed by your administrator").strong());
+        });
+        ui.label(
+            RichText::new(
+                "The service uses the ordered NTS-only sources from policy.json and rejects \
+                 server changes. Manual server selection and custom/NTP checks are disabled \
+                 in the tray.",
+            )
+            .small()
+            .weak(),
+        );
+        return None;
+    }
+
     let current_id = reply.map(|r| r.server_id.as_str());
     let custom = reply.and_then(|r| r.custom.clone());
     let selected_text = match (current_id, &custom) {
@@ -1640,9 +2208,10 @@ fn server_picker(
         (Some(id), _) => servers::find(id).map_or(id.to_string(), |s| s.name.to_string()),
         (None, _) => "—".into(),
     };
+    let gate = source_gate(reply, connected, pending.is_some());
 
     let mut pick = None;
-    ui.add_enabled_ui(connected && pending.is_none(), |ui| {
+    ui.add_enabled_ui(selection_allowed(gate), |ui| {
         egui::ComboBox::from_id_salt("server")
             .width(ui.available_width())
             .height(400.0)
@@ -1671,7 +2240,9 @@ fn server_picker(
                         pick = Some(Pick::SavedCustom(c.host.clone(), c.protocol));
                     }
                 }
-                if ui.selectable_label(false, "Custom server...").clicked() {
+                if custom_probe_allowed(gate)
+                    && ui.selectable_label(false, "Custom server...").clicked()
+                {
                     pick = Some(Pick::NewCustom);
                 }
             });
@@ -1683,15 +2254,17 @@ fn server_picker(
             ui.label(RichText::new("Switching...").weak());
         });
     } else {
-        let note = match reply.map(|r| r.status.protocol) {
-            Some(Some(Protocol::Ntp)) => RichText::new(
+        // The last applied measurement can predate the current selection.
+        let note = match reply.and_then(selected_protocol) {
+            Some(Protocol::Ntp) => RichText::new(
                 "Plain NTP: replies aren't signed, so the time could be faked on the way.",
             )
             .color(WARN),
-            _ => {
+            Some(Protocol::Nts) => {
                 RichText::new("NTS signs every reply, so nobody on the network can fake the time.")
                     .weak()
             }
+            None => return pick,
         };
         ui.label(note.small());
     }
@@ -1791,4 +2364,432 @@ fn light_family(ui: &egui::Ui) -> FontFamily {
 fn tray_icon_image() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
     tray_icon::Icon::from_resource(1, Some((size, size)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn structured(selection: &str) -> Status {
+        Status {
+            host: "nts-a.example.org".into(),
+            protocol: Some(Protocol::Nts),
+            state: "Synced".into(),
+            last_sync: Some(1_700_000_000.0),
+            offset_ms: Some(12.5),
+            delay_ms: Some(8.25),
+            freq_ppm: Some(-3.5),
+            rate_ppm: Some(-3.0),
+            mode: Some("managed".into()),
+            favorite_id: Some("home".into()),
+            active_id: Some("travel-a".into()),
+            last_success_id: Some("travel-a".into()),
+            selection_state: Some(selection.into()),
+            switch_reason: Some("authentication-failover".into()),
+            stratum: Some(2),
+            last_valid_age_s: Some(5.5),
+            next_check_in_s: Some(59.0),
+            ..Status::default()
+        }
+    }
+
+    fn reply(status: Status, managed: bool) -> Reply {
+        Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status,
+            managed,
+        }
+    }
+
+    #[test]
+    fn synchronized_is_the_only_green_state() {
+        let model = status_model(&structured("synchronized"));
+        assert_eq!(model.tone, Tone::Good);
+        assert_eq!(model.tone.color(), GOOD);
+        assert!(!model.limited);
+        assert!(!model.stale);
+        assert_eq!(model.title, "Synchronized");
+        let badge = model.badge.unwrap();
+        assert_eq!(badge.tone, Tone::Good);
+        assert_eq!(badge.text, "NTS · authenticated");
+        assert_eq!(model.favorite.as_deref(), Some("home"));
+        assert_eq!(model.active.as_deref(), Some("travel-a"));
+        assert_eq!(model.offset.as_deref(), Some("+12.50 ms"));
+        assert_eq!(model.rtt.as_deref(), Some("8.2 ms"));
+        assert_eq!(model.stratum.as_deref(), Some("2"));
+        assert_eq!(model.age.as_deref(), Some("6 s ago"));
+        assert_eq!(model.next_check.as_deref(), Some("in 59 s"));
+    }
+
+    #[test]
+    fn plain_ntp_never_gets_a_green_status() {
+        let mut status = structured("synchronized");
+        status.protocol = Some(Protocol::Ntp);
+        status.mode = Some("legacy".into());
+        let model = status_model(&status);
+        assert_eq!(model.tone, Tone::Warn);
+        assert_eq!(model.badge.unwrap().text, "NTP · unauthenticated");
+        status.protocol = None;
+        assert_ne!(status_model(&status).tone, Tone::Good);
+        let old = Status {
+            protocol: Some(Protocol::Ntp),
+            state: "Synced".into(),
+            last_sync: Some(1_700_000_000.0),
+            ..Status::default()
+        };
+        assert_ne!(status_model(&old).tone, Tone::Good);
+    }
+
+    #[test]
+    fn picker_warns_for_selected_ntp_before_its_first_sample() {
+        let mut selected = reply(Status::default(), false);
+        selected.server_id = "pool".into();
+        assert_eq!(selected_protocol(&selected), Some(Protocol::Ntp));
+        selected.status.protocol = Some(Protocol::Nts);
+        assert_eq!(selected_protocol(&selected), Some(Protocol::Ntp));
+        selected.server_id = CUSTOM_ID.into();
+        selected.custom = Some(nts_client::config::CustomServer {
+            host: "ntp.example.org".into(),
+            protocol: Protocol::Ntp,
+        });
+        assert_eq!(selected_protocol(&selected), Some(Protocol::Ntp));
+    }
+
+    #[test]
+    fn fallback_is_warn_with_reason_and_not_green() {
+        let model = status_model(&structured("fallback"));
+        assert_eq!(model.tone, Tone::Warn);
+        assert_eq!(model.tone.color(), WARN);
+        assert_ne!(model.tone.color(), GOOD);
+        assert_eq!(model.title, "Fallback source active");
+        let reason = model.reason.expect("fallback reason");
+        assert!(reason.contains("failed authentication"), "{reason}");
+        assert!(reason.contains("authentication-failover"), "{reason}");
+        let badge = model.badge.expect("badge");
+        assert_ne!(badge.tone, Tone::Good);
+        assert!(badge.text.contains("fallback"), "{}", badge.text);
+
+        let mut no_reason = structured("fallback");
+        no_reason.switch_reason = None;
+        let no_reason = status_model(&no_reason);
+        assert!(
+            no_reason
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("no switch reason")
+        );
+    }
+
+    #[test]
+    fn selection_states_have_distinct_tones_and_never_claim_green() {
+        let mut searching = structured("searching");
+        searching.state = "Connecting".into();
+        searching.last_valid_age_s = None;
+        searching.active_id = None;
+        searching.last_success_id = None;
+        searching.switch_reason = None;
+        let searching = status_model(&searching);
+        assert_eq!(searching.tone, Tone::Search);
+        assert_eq!(searching.tone.color(), ACCENT);
+        assert_ne!(searching.badge.as_ref().unwrap().tone, Tone::Good);
+        assert_eq!(searching.age, None);
+
+        let mut holdover = structured("holdover");
+        holdover.state = "No replies, holding frequency".into();
+        holdover.last_valid_age_s = Some(1000.0);
+        holdover.switch_reason = Some("all-sources-unavailable".into());
+        let holdover = status_model(&holdover);
+        assert_eq!(holdover.tone, Tone::Hold);
+        assert_eq!(holdover.tone.color(), HOLD);
+        assert!(holdover.title.contains("Holdover"));
+        assert!(holdover.stale);
+        let badge = holdover.badge.unwrap();
+        assert_ne!(badge.tone, Tone::Good);
+        assert!(badge.text.contains("last valid"), "{}", badge.text);
+        assert!(!badge.text.contains("authenticated"), "{}", badge.text);
+        assert!(
+            holdover
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("All sources unavailable")
+        );
+
+        let error = status_model(&structured("error"));
+        assert_eq!(error.tone, Tone::Bad);
+        assert_eq!(error.tone.color(), BAD);
+        assert_ne!(error.badge.as_ref().unwrap().tone, Tone::Good);
+
+        let tones = [
+            Tone::Good,
+            Tone::Search,
+            Tone::Warn,
+            Tone::Hold,
+            Tone::Bad,
+            Tone::Neutral,
+        ];
+        for (i, a) in tones.iter().enumerate() {
+            for b in &tones[i + 1..] {
+                assert_ne!(a.color(), b.color(), "{a:?} and {b:?} share a colour");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_or_unconfirmed_synchronized_is_not_green() {
+        let mut stale = structured("synchronized");
+        stale.last_valid_age_s = Some(5000.0);
+        let model = status_model(&stale);
+        assert_eq!(model.tone, Tone::Warn);
+        assert!(model.stale);
+        assert!(model.title.contains("stale"));
+        let badge = model.badge.unwrap();
+        assert_ne!(badge.tone, Tone::Good);
+        assert!(badge.text.contains("last valid"), "{}", badge.text);
+
+        let mut unconfirmed = structured("synchronized");
+        unconfirmed.last_valid_age_s = None;
+        let model = status_model(&unconfirmed);
+        assert_eq!(model.tone, Tone::Warn);
+        assert!(model.title.contains("unconfirmed"));
+        assert_eq!(model.age, None);
+        assert_ne!(model.badge.unwrap().tone, Tone::Good);
+
+        // TLS/NTS configured with a healthy legacy string, but no confirmed
+        // structured selection, must not turn green either.
+        let mut configured_only = structured("searching");
+        configured_only.state = "Synced".into();
+        configured_only.last_valid_age_s = None;
+        assert_ne!(status_model(&configured_only).tone, Tone::Good);
+    }
+
+    #[test]
+    fn pending_or_manual_correction_is_never_green() {
+        let mut pending = structured("synchronized");
+        pending.correction_state = Some("pending-large-correction".into());
+        pending.state = "Pending large correction".into();
+        let model = status_model(&pending);
+        assert_eq!(model.tone, Tone::Warn);
+        assert_eq!(model.title, "Large correction pending");
+        assert_ne!(model.badge.as_ref().unwrap().tone, Tone::Good);
+        assert!(model.reason.as_deref().unwrap().contains("not applied"));
+
+        let mut manual = structured("synchronized");
+        manual.correction_state = Some("manual-needed".into());
+        manual.state = "Manual correction needed".into();
+        let model = status_model(&manual);
+        assert_eq!(model.tone, Tone::Bad);
+        assert_eq!(model.title, "Manual correction needed");
+        assert_ne!(model.badge.as_ref().unwrap().tone, Tone::Good);
+        assert!(model.reason.as_deref().unwrap().contains("manually"));
+
+        let mut measuring = structured("synchronized");
+        measuring.correction_state = Some("measuring".into());
+        measuring.state = "Measuring drift".into();
+        let model = status_model(&measuring);
+        assert_eq!(model.tone, Tone::Warn);
+        assert_eq!(model.title, "Measuring clock drift");
+        assert_ne!(model.badge.as_ref().unwrap().tone, Tone::Good);
+
+        // A service from before the correction-state field (H) still shows a
+        // fresh applied synchronized measurement as healthy.
+        let legacy_structured = structured("synchronized");
+        assert_eq!(legacy_structured.correction_state, None);
+        assert_eq!(status_model(&legacy_structured).tone, Tone::Good);
+    }
+
+    #[test]
+    fn old_reply_without_new_fields_falls_back_to_legacy_display() {
+        let old = Status {
+            host: "time.cloudflare.com".into(),
+            protocol: Some(Protocol::Nts),
+            state: "Synced".into(),
+            last_sync: Some(1_700_000_000.0),
+            offset_ms: Some(4.0),
+            delay_ms: Some(9.0),
+            freq_ppm: Some(1.0),
+            rate_ppm: Some(0.5),
+            ..Status::default()
+        };
+        let model = status_model(&old);
+        assert!(model.limited);
+        assert!(!model.stale);
+        assert_eq!(model.tone, Tone::Good);
+        assert_eq!(model.title, "Synced");
+        assert_eq!(model.offset.as_deref(), Some("+4.00 ms"));
+        assert_eq!(model.rtt.as_deref(), Some("9.0 ms"));
+        assert_eq!(model.drift.as_deref(), Some("+1.00 ppm"));
+        assert_eq!(model.host.as_deref(), Some("time.cloudflare.com"));
+        assert_eq!(model.legacy_last_sync, Some(1_700_000_000.0));
+        // No invented structured values.
+        assert_eq!(model.age, None);
+        assert_eq!(model.stratum, None);
+        assert_eq!(model.favorite, None);
+        assert_eq!(model.active, None);
+        assert_eq!(model.reason, None);
+        assert_eq!(model.badge.as_ref().unwrap().text, "NTS · authenticated");
+
+        let mut down = old.clone();
+        down.state = "No replies, holding frequency".into();
+        let down = status_model(&down);
+        assert_eq!(down.tone, Tone::Warn);
+        let badge = down.badge.unwrap();
+        assert_eq!(badge.tone, Tone::Warn);
+        assert!(!badge.text.contains("authenticated"), "{}", badge.text);
+        assert!(
+            badge.text.contains("no fresh measurement"),
+            "{}",
+            badge.text
+        );
+    }
+
+    #[test]
+    fn unknown_values_stay_unknown_never_zero() {
+        let mut status = structured("synchronized");
+        status.host = String::new();
+        status.offset_ms = None;
+        status.delay_ms = None;
+        status.freq_ppm = None;
+        status.rate_ppm = None;
+        status.stratum = None;
+        status.last_valid_age_s = None;
+        status.next_check_in_s = None;
+        status.favorite_id = None;
+        status.active_id = None;
+        status.last_success_id = None;
+        status.switch_reason = None;
+        let model = status_model(&status);
+        assert_eq!(model.host, None);
+        assert_eq!(model.offset, None);
+        assert_eq!(model.rtt, None);
+        assert_eq!(model.drift, None);
+        assert_eq!(model.stratum, None);
+        assert_eq!(model.age, None);
+        assert_eq!(model.next_check, None);
+        assert_eq!(model.favorite, None);
+        assert_eq!(model.active, None);
+        assert_eq!(model.reason, None);
+        assert_ne!(model.tone, Tone::Good);
+
+        assert_eq!(format_offset(None), None);
+        assert_eq!(format_offset(Some(f64::NAN)), None);
+        assert_eq!(format_rtt(None), None);
+        assert_eq!(format_rtt(Some(-1.0)), None);
+        assert_eq!(format_drift(Some(f64::INFINITY)), None);
+        assert_eq!(format_age(None), None);
+        assert_eq!(format_age(Some(-1.0)), None);
+        assert_eq!(format_age(Some(f64::NAN)), None);
+        assert_eq!(format_next_check(Some(-5.0)), None);
+        assert_eq!(format_age(Some(0.0)).as_deref(), Some("<1 s ago"));
+        assert_eq!(format_age(Some(5.5)).as_deref(), Some("6 s ago"));
+        assert_eq!(format_age(Some(125.0)).as_deref(), Some("2 min ago"));
+    }
+
+    #[test]
+    fn long_ids_hostnames_and_reasons_are_bounded() {
+        let mut status = structured("fallback");
+        status.host = format!("{}.example.org", "h".repeat(300));
+        status.favorite_id = Some(format!("{}-favorite", "ü".repeat(200)));
+        status.active_id = Some("a".repeat(250));
+        status.last_success_id = Some("s".repeat(250));
+        status.switch_reason = Some("r".repeat(400));
+        let model = status_model(&status);
+        let check = |value: &str, max: usize| {
+            assert!(value.chars().count() <= max, "{value:?}");
+            assert!(value.ends_with('…'), "{value:?}");
+        };
+        check(model.host.as_deref().unwrap(), HOST_DISPLAY_CHARS);
+        check(model.favorite.as_deref().unwrap(), ID_DISPLAY_CHARS);
+        check(model.active.as_deref().unwrap(), ID_DISPLAY_CHARS);
+        check(model.last_success.as_deref().unwrap(), ID_DISPLAY_CHARS);
+        check(model.reason.as_deref().unwrap(), REASON_DISPLAY_CHARS);
+
+        assert_eq!(elide("short", 10), "short");
+        assert_eq!(elide("ääääää", 4), "äää…");
+        assert_eq!(elide("anything", 0), "");
+        assert_eq!(elide("", 5), "");
+    }
+
+    #[test]
+    fn switch_reasons_are_translated_and_unknown_ones_bounded() {
+        let auth = format_switch_reason(Some("authentication-failover")).unwrap();
+        assert!(auth.contains("failed authentication"), "{auth}");
+        assert!(auth.contains("authentication-failover"), "{auth}");
+        let timeout = format_switch_reason(Some("timeout-failover")).unwrap();
+        assert!(timeout.contains("timed out"), "{timeout}");
+        assert_eq!(format_switch_reason(None), None);
+        assert_eq!(format_switch_reason(Some("   ")), None);
+        let long = format_switch_reason(Some(&"x".repeat(500))).unwrap();
+        assert_eq!(long.chars().count(), REASON_DISPLAY_CHARS);
+    }
+
+    #[test]
+    fn managed_mode_blocks_selection_and_probe_decisions() {
+        let managed = reply(structured("synchronized"), true);
+        assert!(is_managed_reply(&managed));
+        let gate = source_gate(Some(&managed), true, false);
+        assert_eq!(gate, SourceGate::Managed);
+        assert!(!selection_allowed(gate));
+        assert!(!custom_probe_allowed(gate));
+
+        // The mode field alone also enforces the lock.
+        let mut mode_only = reply(structured("synchronized"), false);
+        mode_only.status.mode = Some("managed".into());
+        assert!(is_managed_reply(&mode_only));
+        let gate = source_gate(Some(&mode_only), true, false);
+        assert_eq!(gate, SourceGate::Managed);
+        assert!(!selection_allowed(gate));
+        assert!(!custom_probe_allowed(gate));
+
+        // An older service with only the compatibility managed flag still
+        // blocks selection and probes.
+        let old_managed = Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status: Status {
+                host: "192.0.2.10".into(),
+                protocol: Some(Protocol::Nts),
+                state: "Synced".into(),
+                ..Status::default()
+            },
+            managed: true,
+        };
+        let gate = source_gate(Some(&old_managed), true, false);
+        assert_eq!(gate, SourceGate::Managed);
+        assert!(!selection_allowed(gate));
+        assert!(!custom_probe_allowed(gate));
+
+        // Unmanaged connected users keep the existing picker and probe.
+        let mut legacy = reply(structured("synchronized"), false);
+        legacy.status.mode = Some("legacy".into());
+        assert!(!is_managed_reply(&legacy));
+        let gate = source_gate(Some(&legacy), true, false);
+        assert_eq!(gate, SourceGate::Allowed);
+        assert!(selection_allowed(gate));
+        assert!(custom_probe_allowed(gate));
+
+        // Disconnected and pending states disable both, even unmanaged.
+        for gate in [
+            source_gate(Some(&legacy), false, false),
+            source_gate(Some(&legacy), true, true),
+            source_gate(None, false, false),
+            source_gate(None, true, false),
+        ] {
+            assert_ne!(gate, SourceGate::Allowed);
+            assert!(!selection_allowed(gate));
+            assert!(!custom_probe_allowed(gate));
+        }
+    }
+
+    #[test]
+    fn unknown_selection_string_is_not_green() {
+        let model = status_model(&structured("something-new"));
+        assert_eq!(model.tone, Tone::Warn);
+        assert!(model.title.contains("Unknown"));
+        assert_ne!(model.badge.unwrap().tone, Tone::Good);
+    }
 }
