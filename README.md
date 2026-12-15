@@ -22,7 +22,7 @@ By default, Windows syncs its clock with plain NTP, whose replies aren't signed.
 
 ## Features
 
-- A **background service** that keeps the clock in sync
+- A **background service** that keeps the clock in sync. Switching servers preserves the learned clock drift but starts a fresh set of offset measurements.
 - A **tray app** showing the time, sync status (offset, delay, drift) and settings
 - **Built-in NTS servers** such as Cloudflare, Netnod, PTB, SIDN Labs, NIC.br and System76 are added by default, with plain NTP and custom servers available after a warning is displayed. Custom servers will try NTS first before falling back to NTP.
 - **Time zone picker** with Windows' automatic time zone capability

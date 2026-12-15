@@ -147,7 +147,12 @@ pub fn run(
 
     loop {
         if let Some(new) = control.switch.borrow_mut().take() {
-            // The clock's drift doesn't depend on the server, so keep the discipline
+            if new != source {
+                clock::set_rate(discipline.change_source()).map_err(|e| e.to_string())?;
+                if let Ok(mut st) = status.lock() {
+                    st.rate_ppm = Some(discipline.rate() * 1e6);
+                }
+            }
             source = new;
             session = None;
             announce(&source, &config, status, log);
