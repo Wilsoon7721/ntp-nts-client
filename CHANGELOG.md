@@ -3,6 +3,10 @@
 Each version's section here is also its GitHub release notes, and what the
 tray's "What's new" link opens.
 
+## Unreleased
+
+- Reject malformed Next Protocol and End of Message records during NTS key exchange.
+
 ## 1.0.3
 
 - Starting with Windows now opens NTS Client quietly in the tray, as intended,
