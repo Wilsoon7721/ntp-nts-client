@@ -2,6 +2,7 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use nts_client::check::check_nts;
 use nts_client::client::{fmt_host_port, query_with, resolve, Plain, Protection, Sample};
 use nts_client::packet::LeapIndicator;
 use nts_client::servers::Protocol;
@@ -9,6 +10,7 @@ use nts_client::{clock, nts, nts_ke, service, sync, time};
 
 const USAGE: &str = "\
 Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts-ke | --sync [-p POLL_SECS]]
+       nts-client --check-nts HOST [-t TIMEOUT_SECS]
        nts-client [--install] [--start] | --stop | --uninstall | --auto-timezone on|off
 
   SERVER   host, host:port, ip or [ipv6]:port (default: time.cloudflare.com)
@@ -18,6 +20,13 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
            then NTS-protected NTP to the server it names
   --nts-ke only run NTS key establishment against SERVER (port 4460) and
            show what was negotiated
+  --check-nts HOST
+           read-only end-to-end NTS check: NTS key exchange with HOST (port
+           4460), then one NTS-authenticated NTP query to the negotiated
+           target. Never changes the clock, service, registry or config and
+           never falls back to plain NTP.
+           Exit codes: 0 ok, 2 usage, 3 DNS, 4 TCP/TLS, 5 NTS-KE,
+           6 UDP/network, 7 NTS authentication, 8 NTP packet validation.
   --set    with --nts: step the system clock to the measured time
            (needs an elevated/administrator terminal)
   --sync   keep the system clock in sync over NTS until Ctrl+C: steps big
@@ -37,14 +46,18 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
                runs this after an admin prompt)
   (these need an elevated terminal)
 
-Measures how far this machine's clock is from SERVER using plain NTP, or NTS with --nts. The system clock is only changed with --set or --sync.";
+Measures how far this machine's clock is from SERVER using plain NTP, or NTS with --nts.
+--check-nts reports the offset as positive when this machine's clock is behind the server.
+The system clock is only changed with --set or --sync.";
 
+#[derive(Debug)]
 struct Args {
     server: String,
     samples: u32,
     timeout: Duration,
     nts: bool,
     nts_ke: bool,
+    check_nts: Option<String>,
     set: bool,
     sync: bool,
     poll: Duration,
@@ -58,12 +71,20 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(raw: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut args = Args {
         server: "time.cloudflare.com".into(),
         samples: 4,
         timeout: Duration::from_secs(5),
         nts: false,
         nts_ke: false,
+        check_nts: None,
         set: false,
         sync: false,
         poll: Duration::from_secs(64),
@@ -75,12 +96,22 @@ fn parse_args() -> Result<Args, String> {
         uninstall: false,
         service: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = raw.into_iter();
+    let mut server_set = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Err(String::new()),
             "--nts" => args.nts = true,
             "--nts-ke" => args.nts_ke = true,
+            "--check-nts" => {
+                let host = it.next().ok_or("--check-nts needs a host")?;
+                if host.is_empty() || host.starts_with('-') {
+                    return Err("--check-nts needs a host".into());
+                }
+                if args.check_nts.replace(host).is_some() {
+                    return Err("--check-nts accepts only one host".into());
+                }
+            }
             "--set" => args.set = true,
             "--sync" => args.sync = true,
             "--install" => args.install = true,
@@ -102,12 +133,12 @@ fn parse_args() -> Result<Args, String> {
             }
             "-t" => {
                 let v = it.next().ok_or("-t needs a value")?;
-                let secs: f64 = v
-                    .parse()
+                args.timeout = v
+                    .parse::<f64>()
                     .ok()
-                    .filter(|&s| s > 0.0)
-                    .ok_or("-t must be > 0")?;
-                args.timeout = Duration::from_secs_f64(secs);
+                    .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                    .filter(|t| !t.is_zero() && std::time::Instant::now().checked_add(*t).is_some())
+                    .ok_or("-t must be a positive, representable timeout")?;
             }
             "-p" => {
                 let v = it.next().ok_or("-p needs a value")?;
@@ -119,8 +150,28 @@ fn parse_args() -> Result<Args, String> {
                 args.poll = Duration::from_secs(secs);
             }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
-            s => args.server = s.into(),
+            s => {
+                args.server = s.into();
+                server_set = true;
+            }
         }
+    }
+    if server_set && args.check_nts.is_some() {
+        return Err("--check-nts accepts only one host".into());
+    }
+    if args.check_nts.is_some()
+        && (args.nts
+            || args.nts_ke
+            || args.set
+            || args.sync
+            || args.install
+            || args.start
+            || args.stop
+            || args.uninstall
+            || args.service
+            || args.auto_timezone.is_some())
+    {
+        return Err("--check-nts cannot be combined with other modes".into());
     }
     if args.set && !args.nts {
         return Err("--set needs --nts: only authenticated time is used to set the clock".into());
@@ -148,6 +199,9 @@ fn main() -> ExitCode {
         }
         ExitCode::FAILURE
     };
+    if args.check_nts.is_some() {
+        return run_check_nts(&args);
+    }
     if args.install {
         if let Err(e) = service::install() {
             return fail(e);
@@ -223,6 +277,48 @@ fn main() -> ExitCode {
     };
     print_summary(&best);
     println!("  Authentication    : none (plain NTP)");
+    ExitCode::SUCCESS
+}
+
+/// Read-only end-to-end NTS check used by `--check-nts`.
+fn run_check_nts(args: &Args) -> ExitCode {
+    let host = args.check_nts.as_deref().unwrap_or_default();
+    let report = match check_nts(host, args.timeout) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "error: NTS check for {host} failed in phase {}: {}",
+                e.phase.label(),
+                e.message
+            );
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    let s = &report.sample;
+    let offset_ms = s.offset.as_millis_f64();
+    println!("NTS check for {}", report.host);
+    println!("  Host              : {}", report.host);
+    println!(
+        "  Negotiated target : {} ({})",
+        report.target, report.target_addr
+    );
+    println!(
+        "  Phase             : ok (NTS-KE at {}, authenticated NTP)",
+        report.ke_peer
+    );
+    println!(
+        "  Phase offset      : {} ({offset_ms:+.3} ms; positive = local clock behind server)",
+        s.offset
+    );
+    println!(
+        "  RTT               : {:.3} ms (NTP round-trip delay)",
+        s.delay.as_millis_f64()
+    );
+    println!("  Stratum           : {}", s.response.stratum);
+    println!(
+        "  Authentication    : NTS (AEAD_AES_SIV_CMAC_256), {} cookies left",
+        report.cookies_left
+    );
     ExitCode::SUCCESS
 }
 
@@ -494,4 +590,55 @@ fn run_nts_ke(args: &Args) -> ExitCode {
         ms(t.exchange)
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn help_is_usage_exit() {
+        assert_eq!(parse(&["--help"]).unwrap_err(), "");
+        assert_eq!(parse(&["-h"]).unwrap_err(), "");
+    }
+
+    #[test]
+    fn check_rejects_unrepresentable_timeouts() {
+        for timeout in ["inf", "1e100", "1e-20", "NaN", "0"] {
+            assert!(parse(&["--check-nts", "example.org", "-t", timeout]).is_err());
+        }
+    }
+
+    #[test]
+    fn check_nts_parses_host_and_timeout() {
+        let a = parse(&["--check-nts", "example.org", "-t", "2"]).unwrap();
+        assert_eq!(a.check_nts.as_deref(), Some("example.org"));
+        assert_eq!(a.timeout, Duration::from_secs(2));
+        assert!(!a.nts && !a.set && !a.sync);
+    }
+
+    #[test]
+    fn check_nts_requires_host() {
+        assert!(parse(&["--check-nts"]).unwrap_err().contains("host"));
+        assert!(parse(&["--check-nts", "--nts"]).unwrap_err().contains("host"));
+    }
+
+    #[test]
+    fn check_rejects_ambiguous_targets() {
+        assert!(parse(&["a.example", "--check-nts", "b.example"]).is_err());
+        assert!(parse(&["--check-nts", "a.example", "b.example"]).is_err());
+        assert!(parse(&["--check-nts", "a.example", "--check-nts", "b.example"]).is_err());
+    }
+
+    #[test]
+    fn check_nts_rejects_conflicting_modes() {
+        for flag in ["--nts", "--nts-ke", "--set", "--sync", "--install", "--start", "--stop", "--uninstall", "--service"] {
+            let e = parse(&["--check-nts", "example.org", flag]).unwrap_err();
+            assert!(e.contains("cannot be combined"), "{flag}: {e}");
+        }
+    }
 }

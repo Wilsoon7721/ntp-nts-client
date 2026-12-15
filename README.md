@@ -49,6 +49,7 @@ Uninstall from **Settings → Apps**.
 `nts-client.exe` can also check servers directly:
 
 ```powershell
+nts-client --check-nts time.cloudflare.com # read-only end-to-end NTS check
 nts-client time.cloudflare.com --nts      # measure the offset over NTS
 nts-client nts.netnod.se --nts-ke         # show what NTS key exchange negotiates
 nts-client pool.ntp.org                   # plain NTP, for comparison
@@ -56,6 +57,32 @@ nts-client pool.ntp.org                   # plain NTP, for comparison
 
 From an administrator terminal, `--nts --set` steps the clock once and
 `--sync` keeps it in sync in the foreground. Run `nts-client --help` for every option.
+
+### Read-only NTS check
+
+`--check-nts <host> [-t TIMEOUT_SECS]` runs the same NTS path as the service:
+NTS key exchange on port 4460, then one NTS-authenticated NTP query to the
+negotiated target. It never falls back to plain NTP and never changes the
+clock, service, registry or configuration, so it works without administrator
+rights and while Windows Time is running.
+
+On success it prints the host, negotiated target, phase, phase offset, RTT and
+stratum. The phase offset is positive when this machine's clock is **behind**
+the server (and negative when it is ahead); RTT is the NTP round-trip delay.
+Keys, cookies, raw packets and certificate contents are not printed.
+
+Failures distinguish the phase and use stable exit codes:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK |
+| 2 | Usage or argument error |
+| 3 | DNS resolution failed |
+| 4 | TCP/TLS connection or handshake failed |
+| 5 | NTS key exchange failed |
+| 6 | UDP send/receive failed or timed out |
+| 7 | NTS authentication failed (Unique ID, authenticator, AEAD, NAK) |
+| 8 | NTP packet validation failed (decode, mode, stratum, leap, timestamp) |
 
 ## Security
 

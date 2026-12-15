@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod check;
 pub mod client;
 pub mod clock;
 pub mod config;

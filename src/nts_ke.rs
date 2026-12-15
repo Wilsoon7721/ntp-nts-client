@@ -130,9 +130,13 @@ pub fn parse_response(records: &[Record]) -> Result<KeResponse, KeError> {
     let mut ntp_server = None;
     let mut ntp_port = None;
 
-    for rec in records {
+    for (index, rec) in records.iter().enumerate() {
         match rec.kind {
-            END_OF_MESSAGE => break,
+            END_OF_MESSAGE => {
+                if !rec.critical || !rec.body.is_empty() || index + 1 != records.len() {
+                    return Err(KeError::BadResponse("invalid End of Message record"));
+                }
+            }
             ERROR => {
                 let code = rec.body_u16s()?.first().copied().unwrap_or(u16::MAX);
                 return Err(KeError::ServerError(code));
@@ -144,6 +148,9 @@ pub fn parse_response(records: &[Record]) -> Result<KeResponse, KeError> {
             }
 
             NEXT_PROTOCOL => {
+                if !rec.critical {
+                    return Err(KeError::BadResponse("non-critical Next Protocol record"));
+                }
                 if protocol.is_some() {
                     return Err(KeError::BadResponse("duplicate Next Protocol record"));
                 }
@@ -564,6 +571,26 @@ mod tests {
         let r = parse_response(&recs).unwrap();
         assert_eq!(r.ntp_server.as_deref(), Some("ntp.example.com"));
         assert_eq!(r.ntp_port, Some(1234));
+    }
+
+    #[test]
+    fn reject_invalid_negotiation_framing() {
+        let mut records = good_response();
+        records[0].critical = false;
+        assert!(parse_response(&records).is_err());
+
+        for invalid in [
+            Record::new(false, END_OF_MESSAGE, vec![]),
+            Record::new(true, END_OF_MESSAGE, vec![0]),
+        ] {
+            let mut records = good_response();
+            *records.last_mut().unwrap() = invalid;
+            assert!(parse_response(&records).is_err());
+        }
+
+        let mut records = good_response();
+        records.push(eom());
+        assert!(parse_response(&records).is_err());
     }
 
     #[test]

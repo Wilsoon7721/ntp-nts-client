@@ -3,6 +3,14 @@
 Each version's section here is also its GitHub release notes, and what the
 tray's "What's new" link opens.
 
+## Unreleased
+
+- Reject malformed Next Protocol and End of Message records during NTS key exchange.
+- Add `--check-nts <host>`, a read-only end-to-end NTS check that reports the
+  negotiated target, phase offset (positive when the local clock is behind the
+  server), RTT, stratum and a stable phase-specific exit code. It never changes
+  the clock, service, registry or configuration and never falls back to plain NTP.
+
 ## 1.0.3
 
 - Starting with Windows now opens NTS Client quietly in the tray, as intended,
